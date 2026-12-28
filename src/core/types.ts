@@ -76,7 +76,9 @@ export interface WorldParams {
   populate: boolean;
 }
 
-export type Role = 'villager' | 'farmer' | 'woodcutter' | 'builder' | 'miner' | 'soldier' | 'settler';
+export type Role =
+  | 'villager' | 'farmer' | 'woodcutter' | 'builder' | 'miner' | 'soldier' | 'settler'
+  | 'hunter' | 'fisher' | 'trader' | 'explorer';
 
 export type TaskKind =
   | ''
@@ -90,7 +92,25 @@ export type TaskKind =
   | 'play'
   | 'social'
   | 'home'
-  | 'deliver';
+  | 'deliver'
+  | 'hunt'
+  | 'fish'
+  | 'trade'
+  | 'explore'
+  | 'pickup'
+  | 'haul'
+  | 'forage';
+
+export interface ResourceStock {
+  wood: number;
+  stone: number;
+  food: number;
+  iron: number;
+  coal: number;
+  gold: number;
+}
+
+export type OreKind = 'stone' | 'iron' | 'coal' | 'gold';
 
 export interface Relation {
   op: number;
@@ -101,7 +121,9 @@ export interface Relation {
   losses?: number;
 }
 
-export type BuildingType = 'townhall' | 'house' | 'temple' | 'tower' | 'barracks' | 'farm' | 'mine' | 'dock';
+export type BuildingType =
+  | 'townhall' | 'house' | 'temple' | 'tower' | 'barracks' | 'farm' | 'mine' | 'dock'
+  | 'warehouse' | 'sawmill' | 'workshop' | 'forge' | 'market' | 'road';
 
 export interface Building {
   type: BuildingType;
@@ -111,6 +133,17 @@ export interface Building {
   progress: number;
   built: boolean;
   seed: number;
+  /** house style: 0 small wooden, 1 wooden, 2 stone, 3 big, 4 upgraded */
+  variant?: number;
+  /** materials required on site */
+  needs?: Partial<ResourceStock>;
+  /** materials delivered by builders */
+  got?: Partial<ResourceStock>;
+  /** mine ore reserve */
+  reserve?: number;
+  maxReserve?: number;
+  ore?: OreKind;
+  depleted?: boolean;
 }
 
 export interface CityStats {
@@ -128,6 +161,32 @@ export interface CityStats {
   farms: number;
   barracks: number;
   temples: number;
+  warehouses: number;
+  mines: number;
+  sawmills: number;
+  workshops: number;
+  forges: number;
+  markets: number;
+  roads: number;
+  towers: number;
+  docks: number;
+  /** ore-rich cells in territory */
+  ore: number;
+  ironOre: number;
+  goldOre: number;
+  trees: number;
+}
+
+export interface CityLogEntry {
+  day: number;
+  text: string;
+}
+
+export interface CityLevelReq {
+  label: string;
+  have: number;
+  need: number;
+  ok: boolean;
 }
 
 export interface City {
@@ -161,6 +220,25 @@ export interface City {
   statsTick: number;
   nextSettle: number;
   unhappyTicks: number;
+  /** townhall finished: settlement has official status and name */
+  official: boolean;
+  /** settlement color on the territory map */
+  color: string;
+  /** settlement stockpile */
+  res: ResourceStock;
+  stockCap: number;
+  adults: number;
+  children: number;
+  workers: number;
+  warriors: number;
+  territoryCells: number;
+  occupiedCells: number;
+  freeCells: number;
+  /** unowned land cells adjacent to the border in each direction */
+  frontier: { n: number; e: number; s: number; w: number };
+  log: CityLogEntry[];
+  /** consecutive empty-city checks (0 population) before the settlement is abandoned */
+  deadTicks?: number;
 }
 
 export interface Civ {
@@ -245,6 +323,19 @@ export interface Entity {
   stuckT: number;
   bestDist: number;
   fxT: number;
+  /** personal name of a resident */
+  name: string;
+  /** index of the building the resident is working on */
+  jobIdx: number;
+  /** resource type being hauled to a construction site */
+  haulKind: number;
+  haulAmt: number;
+  /** nomad personal supplies */
+  invWood: number;
+  invStone: number;
+  invFood: number;
+  /** tick when this woodcutter last felled a tree */
+  fellTick?: number;
 }
 
 export interface Volcano {
@@ -266,6 +357,11 @@ export interface Meteor {
   radius: number;
 }
 
+export interface SelectionSection {
+  title: string;
+  rows: { label: string; value: string; color?: string }[];
+}
+
 export interface SelectionInfo {
   type: 'entity' | 'city' | 'tile' | 'civ';
   entityId?: number;
@@ -278,6 +374,7 @@ export interface SelectionInfo {
   color?: string;
   icon?: string;
   rows: { label: string; value: string; color?: string }[];
+  sections?: SelectionSection[];
   hp?: { cur: number; max: number };
   tags?: string[];
   biome?: Biome;
@@ -366,4 +463,5 @@ export interface UiSnapshot {
   fps: number;
   simSpeedEffective: number;
   counts: { volcanoes: number; fires: number; storms: number };
+  showTerritories: boolean;
 }

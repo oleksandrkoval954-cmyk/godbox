@@ -3,11 +3,15 @@ import {
   clamp, fmtNum, type AnimalId, type QualityId, type RaceId, type SpeciesId,
 } from '../core/constants';
 import type {
-  SelectionInfo, SpeciesCount, Toast, ToolCategory, ToolDef, UiSnapshot, WorldParams,
+  SelectionInfo, SelectionSection, SpeciesCount, Toast, ToolCategory, ToolDef, UiSnapshot, WorldParams,
 } from '../core/types';
 import { Renderer } from '../render/Renderer';
 import { saveAutosave } from '../save/SaveSystem';
 import { CivSystem } from '../sim/CivSystem';
+import {
+  BUILDING_NAMES, CARRY, CARRY_KIND, CHILD_AGE, HOUSE_SPECS, HOUSE_VARIANT_NAMES, RES_NAMES, RACE_TRAITS,
+  cityLabel, houseCapacity, levelName, levelRequirements, resTotal,
+} from '../sim/Civic';
 import { EntitySystem } from '../sim/EntitySystem';
 import { World } from '../world/World';
 import { generateWorld } from '../world/WorldGenerator';
@@ -29,17 +33,21 @@ export function randomSeed(): string {
 
 const ROLE_NAMES: Record<string, string> = {
   villager: 'Житель', farmer: 'Земледелец', woodcutter: 'Лесоруб', builder: 'Строитель',
-  miner: 'Шахтёр', soldier: 'Воин', settler: 'Переселенец',
+  miner: 'Шахтёр', soldier: 'Воин', settler: 'Переселенец', hunter: 'Охотник',
+  fisher: 'Рыбак', trader: 'Торговец', explorer: 'Исследователь',
 };
 const STATE_NAMES: Record<string, string> = {
   idle: 'Отдыхает', work: 'Работает', flee: 'Убегает', march: 'На марше', assault: 'Штурм',
-  hunt: 'Охотится', wander: 'Бродит', attack: 'Нападает', walk: 'Идёт по делам', run: 'Бегает',
-  deliver: 'Несёт добычу', talk: 'Общается',
+  hunt: 'Охотится', wander: 'Бродит', attack: 'Нападает', walk: 'Идёт по делам', run: 'Спешит',
+  deliver: 'Несёт добычу', talk: 'Общается', explore: 'Осматривает земли',
 };
 const TASK_NAMES: Record<string, string> = {
-  chop: 'Рубит деревья', mine: 'Добывает камень', farm: 'Работает в поле', build: 'Возводит здание',
-  berries: 'Собирает ягоды', water: 'Носит воду', stroll: 'Прогулка по городу', play: 'Бегает и играет',
-  social: 'Общается с жителями', home: 'Возвращается домой', deliver: 'Доставляет в ратушу',
+  chop: 'Рубит деревья', mine: 'Добывает ресурсы', farm: 'Работает в поле', build: 'Возводит здание',
+  berries: 'Собирает ягоды', water: 'Носит воду', stroll: 'Прогулка по поселению', play: 'Бегает и играет',
+  social: 'Общается с жителями', home: 'Отдыхает дома', deliver: 'Доставляет на склад',
+  hunt: 'Охотится', fish: 'Рыбачит', trade: 'Торгует', explore: 'Разведывает земли',
+  pickup: 'Забирает материалы со склада', haul: 'Несёт материалы на стройку', forage: 'Собирает припасы',
+  retreat: 'Отступает',
 };
 
 type Sel =
@@ -70,6 +78,7 @@ export class GameEngine {
   tempMode: 1 | -1 = 1;
   areaMode = false;
   selectedCivId: number | null = null;
+  showTerritories = true;
   recentTools: string[] = ['raise', 'forest', 'lightning', 'human'];
   toasts: Toast[] = [];
   hover: { x: number; y: number; text: string } | null = null;
@@ -160,6 +169,7 @@ export class GameEngine {
     if (this.renderer) return;
     this.renderer = new Renderer(this, container);
     this.renderer.setQuality(this.quality);
+    this.renderer.setTerritoriesVisible(this.showTerritories);
     const c = this.renderer.canvas;
     c.addEventListener('pointerdown', this.onPointerDown);
     c.addEventListener('pointermove', this.onPointerMove);
@@ -739,6 +749,7 @@ export class GameEngine {
       this.renderer?.setAreaPreview(null);
       this.setTool('inspect');
     } else if (code === 'KeyR') this.renderer?.resetCamera();
+    else if (code === 'KeyT') this.toggleTerritories();
     else if (code === 'Equal') this.stepSpeed(1);
     else if (code === 'Minus') this.stepSpeed(-1);
   };
@@ -773,12 +784,36 @@ export class GameEngine {
     }
     let bestCityId = -1;
     let bestCityD = Infinity;
+    // townhall is the central object: clicking near it always opens the settlement
     for (const c of this.civs.cities) {
-      const d = Math.hypot(c.cx + 0.5 - tx, c.cy + 0.5 - ty);
-      const lim = Math.max(3.0, c.radius * 0.8);
-      if (d < lim && d < bestCityD) {
-        bestCityD = d;
-        bestCityId = c.id;
+      for (const b of c.buildings) {
+        if (b.type !== 'townhall') continue;
+        const d = Math.hypot(c.cx + 0.5 + b.ox - tx, c.cy + 0.5 + b.oz - ty);
+        if (d < 1.4 && d < bestCityD) {
+          bestCityD = d;
+          bestCityId = c.id;
+        }
+      }
+    }
+    if (bestCityId < 0) {
+      // clicking anywhere on a settlement's territory selects it
+      const w0 = this.world;
+      const ix0 = clamp(Math.floor(tx), 0, w0.size - 1);
+      const iy0 = clamp(Math.floor(ty), 0, w0.size - 1);
+      const tag = w0.cityOwner[iy0 * w0.size + ix0];
+      if (tag > 0) {
+        const c = this.civs.getCity(tag - 1);
+        if (c) bestCityId = c.id;
+      }
+    }
+    if (bestCityId < 0) {
+      for (const c of this.civs.cities) {
+        const d = Math.hypot(c.cx + 0.5 - tx, c.cy + 0.5 - ty);
+        const lim = Math.max(2.4, c.radius * 0.5);
+        if (d < lim && d < bestCityD) {
+          bestCityD = d;
+          bestCityId = c.id;
+        }
       }
     }
     if (bestCityId >= 0) {
@@ -836,29 +871,66 @@ export class GameEngine {
       const civ = e.civId >= 0 ? this.civs.getCiv(e.civId) : undefined;
       const city = e.cityId >= 0 ? this.civs.getCity(e.cityId) : undefined;
       const rows: SelectionInfo['rows'] = [];
-      if (civ) {
-        rows.push({ label: 'Государство', value: civ.name, color: civ.color });
-        if (city) rows.push({ label: 'Город', value: city.name });
-        rows.push({ label: 'Занятие', value: ROLE_NAMES[e.role] || e.role });
-      } else {
+      if (!def.isRace || e.kind === 'animal') {
         rows.push({ label: 'Тип', value: def.diet === 'predator' ? 'Хищник' : 'Травоядное' });
         rows.push({ label: 'Голод', value: `${Math.min(100, Math.round(e.hunger))}%` });
+        rows.push({ label: 'Состояние', value: STATE_NAMES[e.state] || e.state });
+        if (e.task && TASK_NAMES[e.task]) rows.push({ label: 'Задача', value: TASK_NAMES[e.task] });
+        rows.push({ label: 'Координаты', value: `${Math.floor(e.x)} : ${Math.floor(e.y)}` });
+        return {
+          type: 'entity',
+          entityId: e.id,
+          x: e.x,
+          y: e.y,
+          title: def.name,
+          subtitle: 'Животное',
+          icon: e.species,
+          rows,
+          hp: { cur: Math.max(0, Math.round(e.hp)), max: Math.round(e.maxHp) },
+          tags: [],
+        };
+      }
+      const ageYears = Math.floor(e.age / 24);
+      const isChild = e.age < CHILD_AGE;
+      const nomad = !civ;
+      const tags: string[] = [];
+      rows.push({ label: 'Возраст', value: `${ageYears} лет`, color: isChild ? '#9ecbff' : undefined });
+      if (civ) {
+        rows.push({ label: 'Государство', value: civ.name, color: civ.color });
+        if (city) rows.push({ label: 'Поселение', value: cityLabel(city) });
+        rows.push({ label: 'Занятие', value: isChild ? 'Ребёнок' : (ROLE_NAMES[e.role] || e.role) });
+      } else {
+        rows.push({ label: 'Статус', value: e.kind === 'settler' ? 'Переселенец' : 'Странник' });
+        rows.push({ label: 'Занятие', value: e.kind === 'settler' ? 'Идёт основывать поселение' : 'Ищет место для поселения' });
       }
       rows.push({ label: 'Состояние', value: STATE_NAMES[e.state] || e.state });
       if (e.task && TASK_NAMES[e.task]) rows.push({ label: 'Задача', value: TASK_NAMES[e.task] });
+      if (e.haulAmt > 0 && e.haulKind > 0) {
+        const k = CARRY_KIND[e.haulKind];
+        rows.push({ label: 'Несёт', value: `${k ? RES_NAMES[k] : 'Груз'} ×${Math.round(e.haulAmt * 10) / 10}` });
+      } else if (e.carry === CARRY.WATER) {
+        rows.push({ label: 'Несёт', value: 'Вода' });
+      } else if (e.carry !== CARRY.NONE) {
+        const k = CARRY_KIND[e.carry];
+        if (k) rows.push({ label: 'Несёт', value: RES_NAMES[k] });
+      }
+      if (nomad && (e.invWood > 0 || e.invStone > 0 || e.invFood > 0)) {
+        rows.push({ label: 'Припасы', value: `дерево ${Math.floor(e.invWood)} · камень ${Math.floor(e.invStone)} · еда ${Math.floor(e.invFood)}` });
+      }
       rows.push({ label: 'Координаты', value: `${Math.floor(e.x)} : ${Math.floor(e.y)}` });
-      const tags: string[] = [];
+      if (isChild) tags.push('Ребёнок');
       if (e.kind === 'soldier') tags.push('Воин');
       if (e.kind === 'settler') tags.push('Переселенец');
-      if (def.isRace && !civ) tags.push('Одиночка');
+      if (nomad) tags.push('Странник');
+      if (!isChild && civ && ROLE_NAMES[e.role]) tags.push(ROLE_NAMES[e.role]);
       return {
         type: 'entity',
         entityId: e.id,
         civId: civ?.id,
         x: e.x,
         y: e.y,
-        title: def.name,
-        subtitle: civ ? `${civ.name}` : (def.isRace ? 'Свободный житель' : 'Животное'),
+        title: e.name || def.name,
+        subtitle: `${def.name}${civ ? ' · ' + civ.name : ' · вольные странники'}`,
         color: civ?.color,
         icon: e.species,
         rows,
@@ -873,31 +945,121 @@ export class GameEngine {
         return null;
       }
       const civ = this.civs.getCiv(c.civId);
-      const cap = 5 + c.stats.houses * 5 + c.level * 4;
+      const name = cityLabel(c);
+      const cap = houseCapacity(c);
       const net = c.foodRate - c.eatRate;
+      const lvlName = levelName(c.level);
+      const day0 = Math.floor(this.world.tick / TICKS_PER_DAY);
+      const ageDays = Math.max(0, day0 - Math.floor(c.foundedTick / TICKS_PER_DAY));
+      const res = c.res;
+      const reqs = levelRequirements(c, civ);
+      const projects = c.buildings.filter((b) => !b.built).slice(0, 6);
       const tags: string[] = [];
       if (c.capital) tags.push('Столица');
+      if (!c.official) tags.push('Лагерь основателей');
       if (c.starving > 0.3) tags.push('Голод');
       if (c.underSiege > 0) tags.push('В осаде');
       if (c.happiness < 25) tags.push('Недовольство');
+
+      const general: SelectionSection = {
+        title: 'ОБЩЕЕ',
+        rows: [
+          { label: 'Название', value: name },
+          { label: 'Раса', value: civ ? `${RACES[civ.race].name} · ${RACE_TRAITS[civ.race].label}` : '—' },
+          { label: 'Уровень', value: `${c.level} · ${lvlName}` },
+          { label: 'Возраст', value: `${ageDays} дн.` },
+          { label: 'Государство', value: civ ? civ.name : '—', color: civ?.color },
+          { label: 'Правитель', value: civ ? `${civ.title} ${civ.ruler}` : '—' },
+          { label: 'Статус', value: c.official ? 'Официальное поселение' : 'Стоянка основателей (ратуша не достроена)' },
+        ],
+      };
+      const population: SelectionSection = {
+        title: 'НАСЕЛЕНИЕ',
+        rows: [
+          { label: 'Всего', value: `${c.pop} / ${cap} мест` },
+          { label: 'Взрослые', value: `${c.adults}` },
+          { label: 'Дети', value: `${c.children}` },
+          { label: 'Работники', value: `${c.workers}` },
+          { label: 'Воины', value: `${c.warriors}` },
+          {
+            label: 'Рост',
+            value: c.starving > 0.3 ? 'Голод — рост остановлен' : c.pop < cap ? 'Есть свободные места' : 'Нужны новые дома',
+            color: c.starving > 0.3 ? '#ff8a8a' : c.pop < cap ? '#8fe08f' : '#f6c453',
+          },
+          { label: 'Счастье', value: `${Math.round(c.happiness)}%`, color: c.happiness < 30 ? '#ff7a7a' : c.happiness > 65 ? '#8fe08f' : undefined },
+        ],
+      };
+      const economy: SelectionSection = {
+        title: 'ЭКОНОМИКА',
+        rows: [
+          { label: 'Дерево', value: `${Math.floor(res.wood)} / ${c.stockCap}` },
+          { label: 'Камень', value: `${Math.floor(res.stone)} / ${c.stockCap}` },
+          { label: 'Еда', value: `${Math.floor(c.food)} / ${c.foodCap}` },
+          { label: 'Железо', value: `${Math.floor(res.iron)}` },
+          { label: 'Уголь', value: `${Math.floor(res.coal)}` },
+          { label: 'Золото', value: `${Math.floor(res.gold)}` },
+          { label: 'Производство', value: `+${c.foodRate.toFixed(1)} еды`, color: '#8fe08f' },
+          { label: 'Потребление', value: `−${c.eatRate.toFixed(1)} еды`, color: c.eatRate > c.foodRate ? '#ff8a8a' : undefined },
+          { label: 'Баланс', value: `${net >= 0 ? '+' : ''}${net.toFixed(1)}`, color: net >= 0 ? '#8fe08f' : '#ff8a8a' },
+        ],
+      };
+      const territory: SelectionSection = {
+        title: 'ТЕРРИТОРИЯ',
+        rows: [
+          { label: 'Размер', value: `${c.territoryCells} клеток` },
+          { label: 'Занято', value: `${c.occupiedCells}` },
+          { label: 'Свободно', value: `${c.freeCells}` },
+          { label: 'Постройки', value: `${c.builtCount} / ${c.buildings.length}` },
+          { label: 'Дома', value: `${c.stats.houses}` },
+          { label: 'Рудники', value: `${c.stats.mines}` },
+          { label: 'Фермы', value: `${c.stats.farms}` },
+          { label: 'Расширение', value: `С ${c.frontier.n} · В ${c.frontier.e} · Ю ${c.frontier.s} · З ${c.frontier.w}` },
+        ],
+      };
+      const devRows: { label: string; value: string; color?: string }[] = [
+        { label: 'Текущий уровень', value: `${c.level} · ${lvlName}` },
+        { label: 'Следующий уровень', value: c.level >= 6 ? 'Максимум достигнут' : `${c.level + 1} · ${levelName(c.level + 1)}` },
+      ];
+      for (const r of reqs) {
+        devRows.push({ label: r.label, value: `${r.have} / ${r.need}`, color: r.ok ? '#8fe08f' : '#ff8a8a' });
+      }
+      for (const b of projects) {
+        const needSum = resTotal(b.needs || {});
+        const gotSum = Math.min(needSum, resTotal(b.got || {}));
+        const label = b.type === 'house' ? HOUSE_VARIANT_NAMES[Math.max(0, Math.min(4, b.variant || 0))] : BUILDING_NAMES[b.type];
+        devRows.push({
+          label: `Стройка: ${label}`,
+          value: `${Math.floor(gotSum)} / ${Math.floor(needSum)} мат. · ${Math.floor(Math.min(1, b.progress) * 100)}%`,
+          color: gotSum < needSum ? '#f6c453' : '#9ecbff',
+        });
+      }
+      if (projects.length === 0) devRows.push({ label: 'Стройка', value: 'нет активных проектов' });
+      if (c.official && c.pop >= cap) devRows.push({ label: 'Жильё', value: 'Не хватает домов', color: '#f6c453' });
+      devRows.push({ label: 'Запасы', value: `всего ${Math.floor(resTotal(res))} ед. ресурсов` });
+      const sections: SelectionSection[] = [general, population, economy, territory, { title: 'РАЗВИТИЕ', rows: devRows }];
+      if (c.log.length > 0) {
+        sections.push({
+          title: 'ХРОНИКА',
+          rows: c.log.slice(-5).reverse().map((l) => ({ label: `День ${l.day + 1}`, value: l.text })),
+        });
+      }
       return {
         type: 'city',
         cityId: c.id,
         civId: c.civId,
         x: c.cx + 0.5,
         y: c.cy + 0.5,
-        title: c.name,
-        subtitle: `${c.capital ? 'Столица' : 'Город'}${civ ? ' · ' + civ.name : ''}`,
+        title: name,
+        subtitle: `${lvlName}${civ ? ' · ' + civ.name : ''}${c.official ? '' : ' · лагерь'}`,
         color: civ?.color,
         icon: 'city',
         rows: [
           { label: 'Население', value: `${c.pop} / ${cap}` },
           { label: 'Уровень', value: `${c.level}` },
-          { label: 'Счастье', value: `${Math.round(c.happiness)}%`, color: c.happiness < 30 ? '#ff7a7a' : c.happiness > 65 ? '#8fe08f' : undefined },
-          { label: 'Продовольствие', value: `${Math.round(c.food)} (${net >= 0 ? '+' : ''}${net.toFixed(1)}/с)` },
           { label: 'Постройки', value: `${c.builtCount} / ${c.buildings.length}` },
-          { label: 'Земли', value: `${c.stats.cells} клеток` },
+          { label: 'Земли', value: `${c.territoryCells} клеток` },
         ],
+        sections,
         hp: { cur: Math.max(0, Math.round(c.hp)), max: Math.round(c.maxHp) },
         tags,
       };
@@ -958,16 +1120,21 @@ export class GameEngine {
     if (w.snow[i] > 0.05) rows.push({ label: 'Снежный покров', value: `${Math.round(w.snow[i] * 100)}%` });
     if (w.rain[i] > 0.05) rows.push({ label: 'Дождь', value: `${Math.round(w.rain[i] * 100)}%` });
     if (w.river[i] > 0) rows.push({ label: 'Река', value: 'да', color: '#7ec8e3' });
+    const cityTag = w.cityOwner[i];
+    const city = cityTag > 0 ? this.civs.getCity(cityTag - 1) : undefined;
+    if (city) rows.push({ label: 'Поселение', value: cityLabel(city) });
+    if (owner) rows.push({ label: 'Государство', value: owner.name, color: owner.color });
     rows.push({ label: 'Координаты', value: `${ix} : ${iy}` });
     const tags: string[] = [];
+    if (city) tags.push(cityLabel(city));
     if (owner) tags.push(owner.name);
     return {
       type: 'tile',
       x: ix + 0.5,
       y: iy + 0.5,
       title: info.name,
-      subtitle: owner ? `Территория: ${owner.name}` : (w.elev[i] < SEA_LEVEL ? 'Воды океана' : 'Ничейные земли'),
-      color: owner?.color || info.minimap,
+      subtitle: city ? `Земли поселения ${cityLabel(city)}` : owner ? `Территория: ${owner.name}` : (w.elev[i] < SEA_LEVEL ? 'Воды океана' : 'Ничейные земли'),
+      color: city?.color || owner?.color || info.minimap,
       icon: 'tile',
       rows,
       biome: b as SelectionInfo['biome'],
@@ -985,9 +1152,11 @@ export class GameEngine {
     const ix = clamp(Math.floor(ht.x), 0, w.size - 1);
     const iy = clamp(Math.floor(ht.y), 0, w.size - 1);
     const i = iy * w.size + ix;
+    const tag = w.cityOwner[i];
+    const city = tag > 0 ? this.civs.getCity(tag - 1) : undefined;
     this.hover = {
       x: ht.x, y: ht.y,
-      text: `${BIOME_INFO[w.biome[i]].name} · ${Math.round(w.effTemp(i))}°C · выс. ${Math.round(w.elev[i] * 100)}%`,
+      text: `${BIOME_INFO[w.biome[i]].name} · ${Math.round(w.effTemp(i))}°C · выс. ${Math.round(w.elev[i] * 100)}%${city ? ' · ' + cityLabel(city) : ''}`,
     };
   }
 
@@ -1067,6 +1236,12 @@ export class GameEngine {
 
   togglePause(): void {
     this.paused = !this.paused;
+    this.emit();
+  }
+
+  toggleTerritories(): void {
+    this.showTerritories = !this.showTerritories;
+    this.renderer?.setTerritoriesVisible(this.showTerritories);
     this.emit();
   }
 
@@ -1229,6 +1404,7 @@ export class GameEngine {
         fires: this.physics.fireCells.size,
         storms: stormCells > 25 ? 1 : 0,
       },
+      showTerritories: this.showTerritories,
     };
   }
 }

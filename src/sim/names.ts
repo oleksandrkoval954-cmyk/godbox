@@ -74,3 +74,19 @@ export function randRuler(rng: () => number, race: RaceId): { name: string; titl
   const title = def.titles[female ? 1 : 0];
   return { name, title };
 }
+
+const PERSON_SUFFIX = [
+  'дор', 'рин', 'ли', 'ан', 'иэль', 'орн', 'ар', 'ия', 'ук', 'аг', 'ин', 'етта', 'ик', 'ус', 'аш', 'иль',
+];
+
+/** personal name for an ordinary resident */
+export function randPersonName(rng: () => number, race: RaceId): string {
+  const r = RULERS[race];
+  const pool = rng() < 0.5 ? r.m : r.f;
+  const base = pool[Math.floor(rng() * pool.length)];
+  if (rng() < 0.45) {
+    const suf = PERSON_SUFFIX[Math.floor(rng() * PERSON_SUFFIX.length)];
+    return base.slice(0, Math.max(3, base.length - 2)) + suf;
+  }
+  return base;
+}

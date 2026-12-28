@@ -1,6 +1,8 @@
-import { SPECIES_ORDER, TILES, clamp } from '../core/constants';
+import { SPECIES_ORDER, TILES, clamp, type RaceId } from '../core/constants';
 import type { Civ, City, Entity, HistoryEvent, Tree, Volcano, WorldParams } from '../core/types';
 import type { GameEngine } from '../engine/GameEngine';
+import { emptyStats } from '../sim/Civic';
+import { randPersonName } from '../sim/names';
 import { recomputeAll } from '../world/BiomeSystem';
 import { World } from '../world/World';
 
@@ -152,6 +154,7 @@ function serialize(engine: GameEngine): SaveData {
     override: b64(w.override),
     river: b64(w.river),
     owner: b64(new Uint8Array(w.owner.buffer, w.owner.byteOffset, w.owner.byteLength)),
+    cityOwner: b64(new Uint8Array(w.cityOwner.buffer, w.cityOwner.byteOffset, w.cityOwner.byteLength)),
   };
   return {
     v: 1,
@@ -211,6 +214,15 @@ function applySave(engine: GameEngine, d: SaveData): void {
   const ownBytes = unb64(a.owner);
   const ownSrc = new Int16Array(ownBytes.buffer, ownBytes.byteOffset, Math.floor(ownBytes.byteLength / 2));
   w.owner.set(ownSrc.subarray(0, TILES));
+  if (a.cityOwner) {
+    const coBytes = unb64(a.cityOwner);
+    const coSrc = new Int16Array(coBytes.buffer, coBytes.byteOffset, Math.floor(coBytes.byteLength / 2));
+    w.cityOwner.set(coSrc.subarray(0, TILES));
+  } else {
+    w.cityOwner.fill(0);
+  }
+  w.ore.fill(0);
+  w.oreReady = false;
   unpackTrees(w, sw.trees);
 
   engine.world = w;
@@ -219,9 +231,8 @@ function applySave(engine: GameEngine, d: SaveData): void {
   engine.civs.civs = data.civs || [];
   engine.civs.cities = data.cities || [];
   for (const c of engine.civs.cities) {
-    if (!c.stats) {
-      c.stats = { cells: 0, grass: 0, forest: 0, swamp: 0, mountain: 0, water: 0, desert: 0, snow: 0, savanna: 0, jungle: 0, houses: 0, farms: 0, barracks: 0, temples: 0 };
-    }
+    c.stats = c.stats ? { ...emptyStats(), ...c.stats } : emptyStats();
+    if (typeof c.nextSettle !== 'number') c.nextSettle = 0;
   }
   // entities
   const es = engine.entities;
@@ -229,6 +240,19 @@ function applySave(engine: GameEngine, d: SaveData): void {
   es.byId.clear();
   for (const k of SPECIES_ORDER) es.counts[k] = 0;
   for (const e of es.entities) {
+    // defaults for saves created by older versions
+    if (typeof e.jobIdx !== 'number') e.jobIdx = -1;
+    if (typeof e.haulKind !== 'number') e.haulKind = 0;
+    if (typeof e.haulAmt !== 'number') e.haulAmt = 0;
+    if (typeof e.invWood !== 'number') e.invWood = 0;
+    if (typeof e.invStone !== 'number') e.invStone = 0;
+    if (typeof e.invFood !== 'number') e.invFood = 0;
+    if (typeof e.targetCell !== 'number') e.targetCell = -1;
+    if (typeof e.carry !== 'number') e.carry = 0;
+    if (typeof e.task !== 'string') e.task = '';
+    if (typeof e.think !== 'number') e.think = 4;
+    if (typeof e.name !== 'string') e.name = '';
+    if (!e.name && e.kind !== 'animal') e.name = randPersonName(Math.random, e.species as RaceId);
     es.byId.set(e.id, e);
     es.counts[e.species] = (es.counts[e.species] || 0) + 1;
   }

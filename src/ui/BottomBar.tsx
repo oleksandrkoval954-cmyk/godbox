@@ -69,6 +69,13 @@ export function BottomBar({ onOpen }: { onOpen: (m: Exclude<ModalId, null>) => v
         <button className="bb-icon-btn" onClick={() => engine.renderer?.resetCamera()} title="Сбросить камеру (R)">
           <Icon name="camera" size={17} />
         </button>
+        <button
+          className={`bb-icon-btn ${s.showTerritories ? 'active' : ''}`}
+          onClick={() => engine.toggleTerritories()}
+          title="Границы поселений и государств (T)"
+        >
+          <Icon name="flag" size={17} />
+        </button>
         <button className="bb-icon-btn" onClick={() => onOpen('help')} title="Управление и справка">
           <Icon name="help" size={17} />
         </button>

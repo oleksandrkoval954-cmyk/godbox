@@ -1,15 +1,22 @@
 import * as THREE from 'three';
 import type { BuildingType } from '../core/types';
 import type { GameEngine } from '../engine/GameEngine';
+import { RACE_TRAITS } from '../sim/Civic';
 import { BUILDING_MODELS } from './models';
 
-const TYPES: BuildingType[] = ['townhall', 'house', 'temple', 'tower', 'barracks', 'farm', 'mine', 'dock'];
+const TYPES: BuildingType[] = [
+  'townhall', 'house', 'temple', 'tower', 'barracks', 'farm', 'mine', 'dock',
+  'warehouse', 'sawmill', 'workshop', 'forge', 'market', 'road',
+];
 const CAP: Record<BuildingType, number> = {
-  townhall: 70, house: 680, temple: 150, tower: 320, barracks: 300, farm: 300, mine: 220, dock: 180,
+  townhall: 70, house: 680, temple: 150, tower: 320, barracks: 300, farm: 300, mine: 240, dock: 180,
+  warehouse: 220, sawmill: 180, workshop: 180, forge: 160, market: 140, road: 2400,
 };
 const BASE_SCALE: Record<BuildingType, number> = {
   townhall: 1.08, house: 1.0, temple: 1.02, tower: 1.0, barracks: 1.0, farm: 1.0, mine: 1.0, dock: 1.0,
+  warehouse: 1.04, sawmill: 1.0, workshop: 1.0, forge: 1.0, market: 1.0, road: 1.0,
 };
+const HOUSE_VARIANT_SCALE = [0.84, 0.96, 1.04, 1.15, 1.26];
 
 export class BuildingRenderer {
   group = new THREE.Group();
@@ -89,6 +96,10 @@ export class BuildingRenderer {
       const civ = civs.getCiv(city.civId);
       if (!civ) continue;
       const ccol = this.civColor(civ.id, civ.color);
+      const race = civ.race;
+      const rt = (RACE_TRAITS[race] && RACE_TRAITS[race].roofTint) || [1, 1, 1];
+      const raceScale = race === 'orc' ? 1.07 : race === 'dwarf' ? 1.02 : race === 'elf' ? 0.97 : 1;
+      const raceY = race === 'dwarf' ? 0.93 : race === 'orc' ? 1.05 : 1;
       for (let bi = 0; bi < city.buildings.length; bi++) {
         const b = city.buildings[bi];
         const t = b.type;
@@ -105,27 +116,38 @@ export class BuildingRenderer {
         const p = b.built ? 1 : Math.max(0.02, Math.min(1, b.progress));
         const ease = 1 - Math.pow(1 - p, 2.2);
         const seedS = 0.9 + b.seed * 0.2;
-        const s = BASE_SCALE[t] * (t === 'house' ? seedS : 1) * (0.28 + 0.72 * ease);
+        const variant = t === 'house' ? Math.max(0, Math.min(4, b.variant || 0)) : 0;
+        const s = BASE_SCALE[t] * raceScale * (t === 'house' ? seedS * HOUSE_VARIANT_SCALE[variant] : 1) * (0.28 + 0.72 * ease);
         const swing = !b.built ? Math.sin(p * 9.4) * 0.035 * (1 - p) : 0;
         const rot = b.rot + (b.seed - 0.5) * 0.5 + swing;
-        vPos.set(wx, wy, wz);
+        vPos.set(wx, wy + (t === 'road' ? 0.015 : 0), wz);
         eul.set(0, rot, 0);
         q.setFromEuler(eul);
-        vScale.set(s, s * (t === 'farm' ? 1 : 0.55 + 0.45 * ease), s);
+        vScale.set(s, s * (t === 'farm' || t === 'road' ? 1 : (0.55 + 0.45 * ease) * raceY), s);
         m4.compose(vPos, q, vScale);
         const idx = counts[t]++;
         mesh.setMatrixAt(idx, m4);
+        // race and material tint for the base mesh
+        const stone = t === 'house' ? variant >= 2 : (t === 'forge' || t === 'tower' || t === 'mine' || t === 'temple');
+        let br = 0.94 + 0.05 * rt[0];
+        let bg = 0.94 + 0.05 * rt[1];
+        let bb = 0.94 + 0.05 * rt[2];
+        if (stone) { br *= 0.9; bg *= 0.9; bb *= 0.92; }
+        if (t === 'mine' && b.depleted) { br *= 0.6; bg *= 0.6; bb *= 0.6; }
+        if (t === 'townhall' && city.official) { br *= 1.05; bg *= 1.05; bb *= 1.05; }
+        mesh.setColorAt(idx, this.colTmp.setRGB(br, bg, bb));
         const cm = this.cloth[t];
         if (cm) {
           cm.setMatrixAt(idx, m4);
           const shade = 0.8 + b.seed * 0.42;
-          cm.setColorAt(idx, this.colTmp.setRGB(ccol.r * shade, ccol.g * shade, ccol.b * shade));
+          cm.setColorAt(idx, this.colTmp.setRGB(ccol.r * shade * rt[0], ccol.g * shade * rt[1], ccol.b * shade * rt[2]));
         }
       }
     }
     for (const t of TYPES) {
       this.base[t].count = counts[t];
       this.base[t].instanceMatrix.needsUpdate = true;
+      if (this.base[t].instanceColor) this.base[t].instanceColor.needsUpdate = true;
       const cm = this.cloth[t];
       if (cm) {
         cm.count = counts[t];

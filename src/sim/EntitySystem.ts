@@ -3,10 +3,14 @@ import {
   type AnimalId, type RaceId, type SpeciesId,
 } from '../core/constants';
 import { mulberry32 } from '../core/noise';
-import type { City, Civ, Entity, EntityKind, TaskKind } from '../core/types';
+import type { Building, City, Civ, Entity, EntityKind, ResourceStock, TaskKind } from '../core/types';
 import type { GameEngine } from '../engine/GameEngine';
 import type { World } from '../world/World';
 import { growTree } from '../world/WorldGenerator';
+import {
+  CARRY, CARRY_AMOUNT, CARRY_KIND, CARRY_OF, CHILD_AGE, ORE_NAMES, RACE_TRAITS, logCity,
+} from './Civic';
+import { randPersonName } from './names';
 
 const HASH_SIZE = 48;
 const HASH_CELL = 4;
@@ -25,7 +29,7 @@ const BEAR_DMG = 24;
 const BEAR_BITE_CD = 0.85;
 const VILLAGER_BEAST_SENSE = 5.2;
 const VILLAGER_SOLDIER_SENSE = 4.0;
-const FELL_COOLDOWN_TICKS = 24;
+const FELL_COOLDOWN_TICKS = 10;
 
 export const HABITAT: Record<AnimalId, Partial<Record<Biome, number>>> = {
   wolf: { [Biome.Forest]: 1, [Biome.Tundra]: 0.7, [Biome.Snow]: 0.4, [Biome.Savanna]: 0.5, [Biome.Mountain]: 0.3 },
@@ -58,7 +62,6 @@ export class EntitySystem {
   private pfCame: Int32Array = new Int32Array(0);
   private heapNode = new Int32Array(0);
   private heapF = new Float32Array(0);
-  private lastFellTick = -1000;
 
   constructor(private game: GameEngine) {
     this.head.fill(-1);
@@ -80,7 +83,6 @@ export class EntitySystem {
     this.nextId = 1;
     this.counts = {};
     this.hashDirty = true;
-    this.lastFellTick = -1000;
   }
 
   // ---------------- spawn / kill ----------------
@@ -127,12 +129,20 @@ export class EntitySystem {
       stuckT: 0,
       bestDist: 999,
       fxT: 0,
+      name: '',
+      jobIdx: -1,
+      haulKind: 0,
+      haulAmt: 0,
+      invWood: 0,
+      invStone: 0,
+      invFood: 0,
     };
     if (opts) {
       Object.assign(e, opts);
       e.slot = this.entities.length;
       e.alive = true;
     }
+    if (kind !== 'animal' && !e.name) e.name = randPersonName(Math.random, species as RaceId);
     if (kind === 'soldier') {
       e.role = 'soldier';
       e.hp = Math.round(def.hp * 1.15);
@@ -738,6 +748,10 @@ export class EntitySystem {
   // ---------------- civ units ----------------
   private updateUnit(e: Entity, tick: number, dt: number): void {
     const game = this.game;
+    if (e.civId < 0) {
+      this.updateNomad(e, tick, dt);
+      return;
+    }
     const civ = game.civs.getCiv(e.civId);
     if (!civ || !civ.alive) {
       this.killEntity(e, 'civ_gone');
@@ -775,6 +789,9 @@ export class EntitySystem {
       e.task = '';
       e.targetCell = -1;
       e.carry = CARRY_NONE;
+      e.jobIdx = -1;
+      e.haulKind = 0;
+      e.haulAmt = 0;
       e.stuckT = 0;
       e.bestDist = 999;
       return;
@@ -822,6 +839,17 @@ export class EntitySystem {
     return kind === TreeKind.Broadleaf || kind === TreeKind.Pine || kind === TreeKind.Palm || kind === TreeKind.Dead;
   }
 
+  private buildingCell(city: City, b: Building): number {
+    const S = this.w.size;
+    const x = clamp(Math.floor(city.cx + 0.5 + b.ox), 0, S - 1);
+    const y = clamp(Math.floor(city.cy + 0.5 + b.oz), 0, S - 1);
+    return y * S + x;
+  }
+
+  private isHuntable(species: SpeciesId): boolean {
+    return species === 'deer' || species === 'rabbit' || species === 'sheep' || species === 'horse';
+  }
+
   private restInPlace(e: Entity, task: TaskKind, minT: number, maxT: number): void {
     e.state = 'idle';
     e.task = task;
@@ -832,6 +860,19 @@ export class EntitySystem {
     e.stuckT = 0;
     e.bestDist = 999;
     e.hasWork = false;
+    e.path = null;
+    e.pathI = 0;
+  }
+
+  /** true when the straight line between two points stays on passable land */
+  private straightClear(x0: number, y0: number, x1: number, y1: number): boolean {
+    const d = Math.hypot(x1 - x0, y1 - y0);
+    const steps = Math.max(1, Math.ceil(d / 0.3));
+    for (let k = 1; k <= steps; k++) {
+      const t = k / steps;
+      if (!this.passableAt(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)) return false;
+    }
+    return true;
   }
 
   private beginTravel(e: Entity, x: number, y: number, state: 'walk' | 'run' | 'deliver', task: TaskKind, cell: number): void {
@@ -845,21 +886,77 @@ export class EntitySystem {
     e.bestDist = 999;
     e.timer = 0;
     e.moving = true;
-    e.hasWork = task === 'chop' || task === 'mine' || task === 'farm' || task === 'build';
+    e.hasWork = task === 'chop' || task === 'mine' || task === 'farm' || task === 'build' || task === 'hunt' || task === 'fish';
+    // route around water and other obstacles when the straight line is blocked
+    e.path = this.straightClear(e.x, e.y, x, y) ? null : this.findPath(e.x, e.y, x, y);
+    e.pathI = 0;
+  }
+
+  /** progress metric toward the current destination: shrinks along the route waypoints */
+  private travelMetric(e: Entity): number {
+    const path = e.path;
+    if (path && e.pathI < path.length) {
+      const S = this.w.size;
+      const wx = (path[e.pathI] % S) + 0.5;
+      const wy = ((path[e.pathI] / S) | 0) + 0.5;
+      return Math.hypot(e.x - wx, e.y - wy) - e.pathI * 1.2;
+    }
+    return Math.hypot(e.x - e.tx, e.y - e.ty);
+  }
+
+  /** move along the precomputed route (if any), then straight to the destination */
+  private followTravel(e: Entity, dt: number, mult: number): boolean {
+    const path = e.path;
+    if (path && path.length > 0) {
+      const S = this.w.size;
+      while (e.pathI < path.length) {
+        const wx = (path[e.pathI] % S) + 0.5;
+        const wy = ((path[e.pathI] / S) | 0) + 0.5;
+        if (Math.hypot(e.x - wx, e.y - wy) < 0.5) e.pathI++;
+        else break;
+      }
+      if (e.pathI < path.length) {
+        const wx = (path[e.pathI] % S) + 0.5;
+        const wy = ((path[e.pathI] / S) | 0) + 0.5;
+        this.moveTowards(e, wx, wy, dt, mult);
+        return false;
+      }
+      e.path = null;
+    }
+    return this.moveTowards(e, e.tx, e.ty, dt, mult);
+  }
+
+  /** where a worker brings gathered goods: nearest warehouse, townhall, market or the camp centre */
+  private stockPoint(e: Entity, city: City): { x: number; y: number } {
+    const w = this.w;
+    const ccx = city.cx + 0.5;
+    const ccy = city.cy + 0.5;
+    let best: Building | null = null;
+    let bestD = Infinity;
+    for (const b of city.buildings) {
+      if (!b.built) continue;
+      if (b.type !== 'warehouse' && b.type !== 'townhall' && b.type !== 'market') continue;
+      const bx = ccx + b.ox;
+      const by = ccy + b.oz;
+      const d = Math.hypot(bx - e.x, by - e.y) + (b.type === 'warehouse' ? 0 : b.type === 'townhall' ? 2.5 : 5);
+      if (d < bestD) {
+        bestD = d;
+        best = b;
+      }
+    }
+    if (best) {
+      const p = this.standPoint(ccx + best.ox, ccy + best.oz, e.x, e.y, 1.0);
+      if (p) return p;
+    }
+    if (this.passableAt(ccx, ccy)) return { x: ccx, y: ccy };
+    const cell = this.findNearestPassable(ccx, ccy, 4);
+    if (cell >= 0) return { x: (cell % w.size) + 0.5, y: ((cell / w.size) | 0) + 0.5 };
+    return { x: ccx, y: ccy };
   }
 
   private startDeliver(e: Entity, city: City): void {
-    const w = this.w;
-    let tx = city.cx + 0.5;
-    let ty = city.cy + 0.5;
-    if (!this.passableAt(tx, ty)) {
-      const cell = this.findNearestPassable(tx, ty, 4);
-      if (cell >= 0) {
-        tx = (cell % w.size) + 0.5;
-        ty = ((cell / w.size) | 0) + 0.5;
-      }
-    }
-    this.beginTravel(e, tx, ty, 'deliver', 'deliver', -1);
+    const p = this.stockPoint(e, city);
+    this.beginTravel(e, p.x, p.y, 'deliver', 'deliver', -1);
   }
 
   private standPoint(fxX: number, fxY: number, refX: number, refY: number, offset: number): { x: number; y: number } | null {
@@ -951,108 +1048,293 @@ export class EntitySystem {
     return threat;
   }
 
-  private planVillager(e: Entity, city: City, civ: Civ): void {
-    const w = this.w;
-    const S = w.size;
-    if ((e.carry || CARRY_NONE) !== CARRY_NONE) {
-      this.startDeliver(e, city);
-      return;
-    }
-    const ccx = city.cx + 0.5;
-    const ccy = city.cy + 0.5;
-    const role = e.role;
-    const workR = Math.min(12, 4 + city.radius * 0.8);
-
-    if (role === 'builder') {
-      const site = city.buildings.find((b) => !b.built);
-      if (site) {
-        const fxX = ccx + site.ox;
-        const fxY = ccy + site.oz;
-        const p = this.standPoint(fxX, fxY, ccx, ccy, 0.85);
-        if (p) {
-          const cell = clamp(Math.floor(fxY), 0, S - 1) * S + clamp(Math.floor(fxX), 0, S - 1);
-          this.beginTravel(e, p.x, p.y, 'walk', 'build', cell);
-          return;
-        }
-      }
-      e.role = 'villager';
-    } else if (role === 'woodcutter') {
-      const cell = this.findCellNear(city.cx, city.cy, workR, (i) => {
-        if (!this.passCell(i)) return false;
-        const list = w.treesByCell[i];
-        if (!list) return false;
-        for (let k = 0; k < list.length; k++) if (EntitySystem.isWoodTree(list[k].kind)) return true;
-        return false;
-      });
-      if (cell >= 0) {
-        const fxX = (cell % S) + 0.5;
-        const fxY = ((cell / S) | 0) + 0.5;
-        const p = this.standPoint(fxX, fxY, ccx, ccy, 0.72);
-        if (p) {
-          this.beginTravel(e, p.x, p.y, 'walk', 'chop', cell);
-          return;
-        }
-      }
-      e.role = 'villager';
-    } else if (role === 'miner') {
-      const cell = this.findCellNear(city.cx, city.cy, workR, (i) => {
-        if (!this.passCell(i) || w.isWater(i)) return false;
-        if (w.lava[i] > 0.15 || w.fire[i] > 0.2) return false;
-        return w.biome[i] === Biome.Mountain || w.elev[i] > 0.66 || w.biome[i] === Biome.Ash;
-      });
-      if (cell >= 0) {
-        const fxX = (cell % S) + 0.5;
-        const fxY = ((cell / S) | 0) + 0.5;
-        const p = this.standPoint(fxX, fxY, ccx, ccy, 0.55);
-        if (p) {
-          this.beginTravel(e, p.x, p.y, 'walk', 'mine', cell);
-          return;
-        }
-      }
-      e.role = 'villager';
-    } else if (role === 'farmer') {
-      const farms = city.buildings.filter((b) => b.type === 'farm' && b.built);
-      if (farms.length > 0) {
-        const b = farms[(Math.random() * farms.length) | 0];
-        const fxX = ccx + b.ox;
-        const fxY = ccy + b.oz;
-        const p = this.standPoint(fxX, fxY, ccx, ccy, 0.95);
-        if (p) {
-          const cell = clamp(Math.floor(fxY), 0, S - 1) * S + clamp(Math.floor(fxX), 0, S - 1);
-          this.beginTravel(e, p.x, p.y, 'walk', 'farm', cell);
-          return;
-        }
-      }
-      const p = this.randomPointNear(ccx, ccy, 1.5, 6, e.x, e.y);
+  private goRest(e: Entity, city: City, ccx: number, ccy: number): void {
+    const houses = city.buildings.filter((b) => b.type === 'house' && b.built);
+    if (houses.length > 0 && Math.random() < 0.85) {
+      const b = houses[e.id % houses.length];
+      const fxX = ccx + b.ox;
+      const fxY = ccy + b.oz;
+      const p = this.standPoint(fxX, fxY, ccx, ccy, 1.05) || this.standPoint(fxX, fxY, e.x, e.y, 1.1);
       if (p) {
-        const cell = clamp(Math.floor(p.y), 0, S - 1) * S + clamp(Math.floor(p.x), 0, S - 1);
-        this.beginTravel(e, p.x, p.y, 'walk', 'farm', cell);
+        if (Math.hypot(p.x - e.x, p.y - e.y) < 0.7) {
+          this.restInPlace(e, 'home', 4, 8);
+        } else {
+          this.beginTravel(e, p.x, p.y, 'walk', 'home', -1);
+        }
         return;
       }
-      e.role = 'villager';
     }
+    this.restInPlace(e, '', 3.5, 7.5);
+  }
 
-    const night = w.timeOfDay < 0.23 || w.timeOfDay > 0.8;
-    if (night) {
-      const houses = city.buildings.filter((b) => b.type === 'house' && b.built);
-      if (houses.length > 0 && Math.random() < 0.8) {
-        const b = houses[(Math.random() * houses.length) | 0];
-        const fxX = ccx + b.ox;
-        const fxY = ccy + b.oz;
-        const p = this.standPoint(fxX, fxY, ccx, ccy, 1.05);
+  // ----- profession planners: return true when a task was assigned -----
+  private planBuilder(e: Entity, city: City, civ: Civ): boolean {
+    const w = this.w;
+    const S = w.size;
+    const ccx = city.cx + 0.5;
+    const ccy = city.cy + 0.5;
+    const idx = city.buildings.findIndex((b) => !b.built);
+    if (idx < 0) return false;
+    const b = city.buildings[idx];
+    const needs = b.needs || {};
+    const got = b.got || {};
+    const keys: (keyof ResourceStock)[] = ['wood', 'stone', 'iron', 'gold'];
+    let kind: keyof ResourceStock | null = null;
+    let need = 0;
+    for (const k of keys) {
+      const n = (needs[k] || 0) - (got[k] || 0);
+      if (n > 0.01) {
+        kind = k;
+        need = n;
+        break;
+      }
+    }
+    const fxX = ccx + b.ox;
+    const fxY = ccy + b.oz;
+    if (!kind) {
+      // every material has been delivered: build
+      const p = this.standPoint(fxX, fxY, ccx, ccy, 0.85) || this.standPoint(fxX, fxY, e.x, e.y, 1.0);
+      if (!p) return false;
+      const cell = clamp(Math.floor(p.y), 0, S - 1) * S + clamp(Math.floor(p.x), 0, S - 1);
+      this.beginTravel(e, p.x, p.y, 'walk', 'build', cell);
+      e.jobIdx = -1;
+      return true;
+    }
+    if (city.res[kind] < Math.min(need, 1) - 0.001) {
+      // nothing in the stockpile yet: wait by the site until woodcutters / miners bring some
+      const p = this.standPoint(fxX, fxY, ccx, ccy, 1.3) || this.standPoint(fxX, fxY, e.x, e.y, 1.4);
+      if (p) {
+        e.jobIdx = -1;
+        e.haulKind = 0;
+        e.haulAmt = 0;
+        if (Math.hypot(p.x - e.x, p.y - e.y) < 0.8) {
+          this.restInPlace(e, '', 0.7, 1.8);
+        } else {
+          this.beginTravel(e, p.x, p.y, 'walk', '', -1);
+        }
+        return true;
+      }
+      return false;
+    }
+    // fetch the material from the stockpile and carry it to the construction site
+    const sp = this.stockPoint(e, city);
+    e.jobIdx = idx;
+    e.haulKind = CARRY_OF[kind];
+    e.haulAmt = 0;
+    e.carry = CARRY_NONE;
+    e.targetCell = -1;
+    this.beginTravel(e, sp.x, sp.y, 'walk', 'pickup', -1);
+    void need;
+    void civ;
+    return true;
+  }
+
+  private planWoodcutter(e: Entity, city: City, civ: Civ): boolean {
+    const w = this.w;
+    const S = w.size;
+    const ccx = city.cx + 0.5;
+    const ccy = city.cy + 0.5;
+    const workR = Math.min(15, 5 + city.radius);
+    const cell = this.findCellNear(city.cx, city.cy, workR, (i) => {
+      if (!this.passCell(i)) return false;
+      const list = w.treesByCell[i];
+      if (!list) return false;
+      for (let k = 0; k < list.length; k++) if (EntitySystem.isWoodTree(list[k].kind)) return true;
+      return false;
+    });
+    if (cell < 0) return false;
+    const fxX = (cell % S) + 0.5;
+    const fxY = ((cell / S) | 0) + 0.5;
+    const p = this.standPoint(fxX, fxY, ccx, ccy, 0.72) || this.standPoint(fxX, fxY, e.x, e.y, 0.9);
+    if (!p) return false;
+    this.beginTravel(e, p.x, p.y, 'walk', 'chop', cell);
+    e.jobIdx = -1;
+    void civ;
+    return true;
+  }
+
+  private planMiner(e: Entity, city: City, civ: Civ): boolean {
+    const w = this.w;
+    const S = w.size;
+    const ccx = city.cx + 0.5;
+    const ccy = city.cy + 0.5;
+    // 1. built mines with reserves left
+    const mines: number[] = [];
+    for (let i = 0; i < city.buildings.length; i++) {
+      const b = city.buildings[i];
+      if (b.type === 'mine' && b.built && !b.depleted && (b.reserve === undefined || b.reserve > 0)) mines.push(i);
+    }
+    if (mines.length > 0) {
+      let list = mines;
+      if (city.res.stone < 24) {
+        // construction starves for stone: work a stone mine, or quarry rocks with half the crew
+        const stoneMines = mines.filter((i) => (city.buildings[i].ore || 'stone') === 'stone');
+        if (stoneMines.length > 0) list = stoneMines;
+        else if (e.id % 2 === 0) list = [];
+      }
+      if (list.length > 0) {
+        const mi = list[e.id % list.length];
+        const b = city.buildings[mi];
+        const mx = ccx + b.ox;
+        const my = ccy + b.oz;
+        const p = this.standPoint(mx, my, ccx, ccy, 1.15) || this.standPoint(mx, my, e.x, e.y, 1.2);
         if (p) {
-          this.beginTravel(e, p.x, p.y, 'walk', 'home', -1);
-          return;
+          const cell = clamp(Math.floor(my), 0, S - 1) * S + clamp(Math.floor(mx), 0, S - 1);
+          this.beginTravel(e, p.x, p.y, 'walk', 'mine', cell);
+          e.jobIdx = mi;
+          return true;
         }
       }
-      this.restInPlace(e, '', 3.5, 7.5);
-      return;
     }
+    // 2. no mine yet: gather stone from rocks and ore outcrops near the settlement
+    if (!w.oreReady) this.game.civs.ensureOre();
+    const workR = Math.min(15, 5 + city.radius);
+    const cell = this.findCellNear(city.cx, city.cy, workR, (i) => {
+      if (!this.passCell(i) || w.isWater(i)) return false;
+      if (w.lava[i] > 0.15 || w.fire[i] > 0.2) return false;
+      return w.biome[i] === Biome.Mountain || w.elev[i] > 0.66 || w.biome[i] === Biome.Ash || w.ore[i] > 0.24;
+    });
+    if (cell < 0) return false;
+    const fxX = (cell % S) + 0.5;
+    const fxY = ((cell / S) | 0) + 0.5;
+    const p = this.standPoint(fxX, fxY, ccx, ccy, 0.6) || this.standPoint(fxX, fxY, e.x, e.y, 0.8);
+    if (!p) return false;
+    this.beginTravel(e, p.x, p.y, 'walk', 'mine', cell);
+    e.jobIdx = -1;
+    void civ;
+    return true;
+  }
 
+  private planFarmer(e: Entity, city: City, civ: Civ): boolean {
+    const S = this.w.size;
+    const ccx = city.cx + 0.5;
+    const ccy = city.cy + 0.5;
+    const farms = city.buildings.filter((b) => b.type === 'farm' && b.built);
+    if (farms.length > 0) {
+      const b = farms[e.id % farms.length];
+      const fxX = ccx + b.ox;
+      const fxY = ccy + b.oz;
+      const p = this.standPoint(fxX, fxY, ccx, ccy, 1.0) || this.standPoint(fxX, fxY, e.x, e.y, 1.1);
+      if (p) {
+        const cell = clamp(Math.floor(fxY), 0, S - 1) * S + clamp(Math.floor(fxX), 0, S - 1);
+        this.beginTravel(e, p.x, p.y, 'walk', 'farm', cell);
+        return true;
+      }
+    }
+    // no farm built yet: work a patch of wild land near the settlement
+    const p = this.randomPointNear(ccx, ccy, 2.2, 6.5, e.x, e.y);
+    if (!p) return false;
+    const cell = clamp(Math.floor(p.y), 0, S - 1) * S + clamp(Math.floor(p.x), 0, S - 1);
+    this.beginTravel(e, p.x, p.y, 'walk', 'farm', cell);
+    void civ;
+    return true;
+  }
+
+  private planFisher(e: Entity, city: City, civ: Civ): boolean {
+    const S = this.w.size;
+    const cell = this.findCellNear(city.cx, city.cy, Math.min(15, 6 + city.radius), (i) => {
+      if (!this.passCell(i)) return false;
+      const x = i % S;
+      const y = (i / S) | 0;
+      for (let k = 0; k < 4; k++) {
+        const nx = x + [1, -1, 0, 0][k];
+        const ny = y + [0, 0, 1, -1][k];
+        if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+        if (this.w.isWater(ny * S + nx)) return true;
+      }
+      return false;
+    });
+    if (cell < 0) return false;
+    this.beginTravel(e, (cell % S) + 0.5, ((cell / S) | 0) + 0.5, 'walk', 'fish', cell);
+    e.jobIdx = -1;
+    void civ;
+    return true;
+  }
+
+  private planHunter(e: Entity, city: City, civ: Civ): boolean {
+    const ccx = city.cx + 0.5;
+    const ccy = city.cy + 0.5;
+    let best: Entity | null = null;
+    let bestD = 17;
+    this.forEachInRadius(e.x, e.y, 17, (o, d) => {
+      if (!o.alive || o.kind !== 'animal') return;
+      if (!this.isHuntable(o.species as SpeciesId)) return;
+      if (d >= bestD) return;
+      if (Math.hypot(o.x - ccx, o.y - ccy) > 19) return;
+      bestD = d;
+      best = o;
+    });
+    const t = best as Entity | null;
+    if (!t) return false;
+    e.targetId = t.id;
+    e.state = 'run';
+    e.task = 'hunt';
+    e.targetCell = -1;
+    e.timer = 24;
+    e.moving = true;
+    e.stuckT = 0;
+    e.bestDist = 999;
+    e.hasWork = true;
+    e.tx = t.x;
+    e.ty = t.y;
+    void civ;
+    return true;
+  }
+
+  private planTrader(e: Entity, city: City, civ: Civ): boolean {
+    const S = this.w.size;
+    const ccx = city.cx + 0.5;
+    const ccy = city.cy + 0.5;
+    const markets = city.buildings.filter((b) => b.type === 'market' && b.built);
+    if (markets.length === 0) return false;
+    const b = markets[e.id % markets.length];
+    const fxX = ccx + b.ox;
+    const fxY = ccy + b.oz;
+    const p = this.standPoint(fxX, fxY, ccx, ccy, 1.05) || this.standPoint(fxX, fxY, e.x, e.y, 1.1);
+    if (!p) return false;
+    const cell = clamp(Math.floor(fxY), 0, S - 1) * S + clamp(Math.floor(fxX), 0, S - 1);
+    this.beginTravel(e, p.x, p.y, 'walk', 'trade', cell);
+    e.jobIdx = -1;
+    void civ;
+    return true;
+  }
+
+  private planExplorer(e: Entity, city: City, civ: Civ): boolean {
+    const w = this.w;
+    const ccx = city.cx + 0.5;
+    const ccy = city.cy + 0.5;
+    const dHome = Math.hypot(e.x - ccx, e.y - ccy);
+    for (let k = 0; k < 12; k++) {
+      let a: number;
+      let r: number;
+      if (dHome > 24) {
+        // far away: turn back toward the settlement
+        a = Math.atan2(ccy - e.y, ccx - e.x) + (Math.random() - 0.5) * 1.2;
+        r = Math.max(2, dHome - (8 + Math.random() * 10));
+      } else {
+        a = Math.random() * Math.PI * 2;
+        r = 9 + Math.random() * 13;
+      }
+      const px = clamp(ccx + Math.cos(a) * r, 2, w.size - 2);
+      const py = clamp(ccy + Math.sin(a) * r, 2, w.size - 2);
+      if (!this.passableAt(px, py)) continue;
+      this.beginTravel(e, px, py, 'run', 'explore', -1);
+      e.jobIdx = -1;
+      void civ;
+      return true;
+    }
+    return false;
+  }
+
+  private planIdle(e: Entity, city: City): void {
+    const w = this.w;
+    const S = w.size;
+    const ccx = city.cx + 0.5;
+    const ccy = city.cy + 0.5;
     const roll = Math.random();
     let planned = false;
 
-    if (roll < 0.12) {
+    if (roll < 0.14) {
       const cell = this.findCellNear(city.cx, city.cy, 10, (i) => {
         if (!this.passCell(i)) return false;
         const x = i % S;
@@ -1071,7 +1353,7 @@ export class EntitySystem {
       }
     }
 
-    if (!planned && roll < 0.24) {
+    if (!planned && roll < 0.3) {
       const cell = this.findCellNear(city.cx, city.cy, 10, (i) => {
         if (!this.passCell(i)) return false;
         const list = w.treesByCell[i];
@@ -1090,7 +1372,7 @@ export class EntitySystem {
       }
     }
 
-    if (!planned && roll < 0.4) {
+    if (!planned && roll < 0.48) {
       const mates: Entity[] = [];
       this.forEachInRadius(e.x, e.y, 8, (o) => {
         if (o.id !== e.id && o.alive && o.kind === 'villager' && o.civId === e.civId && o.state !== 'flee') mates.push(o);
@@ -1112,7 +1394,7 @@ export class EntitySystem {
       }
     }
 
-    if (!planned && roll < 0.58) {
+    if (!planned && roll < 0.6) {
       const p = this.randomPointNear(ccx, ccy, 3, 8, e.x, e.y);
       if (p) {
         this.beginTravel(e, p.x, p.y, 'run', 'play', -1);
@@ -1121,11 +1403,83 @@ export class EntitySystem {
     }
 
     if (!planned) {
-      const rad = Math.min(7, 2.4 + city.level * 0.9);
+      const rad = Math.min(8, 2.4 + city.level * 0.9 + (city.official ? 0 : 1.5));
       const p = this.randomPointNear(ccx, ccy, 1.2, rad, e.x, e.y) || this.randomPointNear(e.x, e.y, 1.5, 4, e.x, e.y);
       if (p) this.beginTravel(e, p.x, p.y, 'walk', 'stroll', -1);
       else this.restInPlace(e, '', 1, 2.5);
     }
+  }
+
+  private planChild(e: Entity, city: City): void {
+    const w = this.w;
+    const ccx = city.cx + 0.5;
+    const ccy = city.cy + 0.5;
+    const night = w.timeOfDay < 0.23 || w.timeOfDay > 0.8;
+    if (night) {
+      this.goRest(e, city, ccx, ccy);
+      return;
+    }
+    const roll = Math.random();
+    if (roll < 0.55) {
+      const rad = Math.min(6, 2.6 + city.level * 0.7);
+      const p = this.randomPointNear(ccx, ccy, 1.0, rad, e.x, e.y);
+      if (p) {
+        this.beginTravel(e, p.x, p.y, 'run', 'play', -1);
+        return;
+      }
+    }
+    if (roll < 0.75) {
+      const mates: Entity[] = [];
+      this.forEachInRadius(e.x, e.y, 7, (o) => {
+        if (o.id !== e.id && o.alive && o.kind === 'villager' && o.civId === e.civId && o.state !== 'flee') mates.push(o);
+      });
+      if (mates.length > 0) {
+        const m = mates[(Math.random() * mates.length) | 0];
+        const ang = Math.random() * Math.PI * 2;
+        const px = m.x + Math.cos(ang) * 0.8;
+        const py = m.y + Math.sin(ang) * 0.8;
+        if (this.passableAt(px, py)) {
+          this.beginTravel(e, px, py, 'walk', 'social', -1);
+          e.targetId = m.id;
+          return;
+        }
+      }
+    }
+    this.restInPlace(e, 'play', 0.8, 2.2);
+  }
+
+  private planVillager(e: Entity, city: City, civ: Civ): void {
+    const w = this.w;
+    if ((e.carry || CARRY_NONE) !== CARRY_NONE) {
+      this.startDeliver(e, city);
+      return;
+    }
+    const ccx = city.cx + 0.5;
+    const ccy = city.cy + 0.5;
+    const role = e.role;
+    const night = w.timeOfDay < 0.23 || w.timeOfDay > 0.8;
+    if (night && Math.random() < (role === 'builder' ? 0.35 : 0.8)) {
+      this.goRest(e, city, ccx, ccy);
+      return;
+    }
+    let planned = false;
+    switch (role) {
+      case 'builder': planned = this.planBuilder(e, city, civ); break;
+      case 'woodcutter': planned = this.planWoodcutter(e, city, civ); break;
+      case 'miner': planned = this.planMiner(e, city, civ); break;
+      case 'farmer': planned = this.planFarmer(e, city, civ); break;
+      case 'hunter': planned = this.planHunter(e, city, civ); break;
+      case 'fisher': planned = this.planFisher(e, city, civ); break;
+      case 'trader': planned = this.planTrader(e, city, civ); break;
+      case 'explorer': planned = this.planExplorer(e, city, civ); break;
+      default: break;
+    }
+    if (planned) return;
+    if (night) {
+      this.goRest(e, city, ccx, ccy);
+      return;
+    }
+    this.planIdle(e, city);
   }
 
   private workFx(e: Entity, task: TaskKind, dt: number): void {
@@ -1158,16 +1512,23 @@ export class EntitySystem {
       case 'farm':
         fx.burstAt(fxX + (Math.random() - 0.5) * 0.7, fxY + (Math.random() - 0.5) * 0.7, 'leaf', 0.3);
         break;
+      case 'fish':
       case 'water':
         fx.burstAt(fxX, fxY, 'splash', 0.42);
+        break;
+      case 'trade':
+        fx.burstAt(fxX, fxY, 'spark', 0.34);
+        break;
+      case 'hunt':
+        fx.burstAt(e.tx, e.ty, 'debris', 0.34);
         break;
       default:
         break;
     }
   }
 
-  private fellWoodTree(cell: number, tick: number): boolean {
-    if (tick - this.lastFellTick < FELL_COOLDOWN_TICKS) return false;
+  private fellWoodTree(cell: number, tick: number, e: Entity): boolean {
+    if (tick - (e.fellTick ?? -1000) < FELL_COOLDOWN_TICKS) return false;
     const w = this.w;
     const list = w.treesByCell[cell];
     if (!list || list.length === 0) return false;
@@ -1183,56 +1544,189 @@ export class EntitySystem {
     if (list.length === 0) w.treesByCell[cell] = null;
     w.treeCount = Math.max(0, w.treeCount - 1);
     w.treeVersion++;
-    this.lastFellTick = tick;
+    e.fellTick = tick;
     return true;
   }
 
   private depositCarry(e: Entity, city: City, civ: Civ): void {
     const carry = e.carry || CARRY_NONE;
-    if (carry === CARRY_WOOD) civ.wood = Math.min(999, civ.wood + 4);
-    else if (carry === CARRY_STONE) civ.stone = Math.min(999, civ.stone + 3);
-    else if (carry === CARRY_FOOD) city.food = Math.min(city.foodCap, city.food + 1.4);
-    if (carry !== CARRY_NONE) this.game.fx?.burstAt(e.x, e.y, 'spark', 0.3);
+    const kind = carry === CARRY_WATER ? undefined : CARRY_KIND[carry];
+    if (kind) {
+      const amt = e.haulAmt > 0 ? e.haulAmt : 1;
+      const added = this.game.civs.addCityRes(city, kind, amt);
+      if (added > 0) this.game.fx?.burstAt(e.x, e.y, 'spark', 0.3);
+    }
+    e.carry = CARRY_NONE;
+    e.haulAmt = 0;
+    void civ;
+  }
+
+  private arrivePickup(e: Entity, city: City, civ: Civ): void {
+    const S = this.w.size;
+    const b = e.jobIdx >= 0 ? city.buildings[e.jobIdx] : undefined;
+    const kind = CARRY_KIND[e.haulKind];
+    if (!b || b.built || !kind) {
+      e.jobIdx = -1;
+      e.haulKind = 0;
+      e.haulAmt = 0;
+      this.restInPlace(e, '', 0.3, 0.8);
+      return;
+    }
+    const needs = b.needs || {};
+    const got = b.got || {};
+    const need = (needs[kind] || 0) - (got[kind] || 0);
+    const take = Math.min(need, CARRY_AMOUNT[kind] || 3, city.res[kind]);
+    if (take < 0.02) {
+      e.jobIdx = -1;
+      e.haulKind = 0;
+      e.haulAmt = 0;
+      this.restInPlace(e, '', 0.6, 1.4);
+      return;
+    }
+    city.res[kind] -= take;
+    if (kind === 'food') city.food = city.res.food;
+    if (kind === 'gold') civ.gold = Math.max(0, civ.gold - take);
+    e.haulAmt = take;
+    e.carry = e.haulKind;
+    const ccx = city.cx + 0.5;
+    const ccy = city.cy + 0.5;
+    const fxX = ccx + b.ox;
+    const fxY = ccy + b.oz;
+    const p = this.standPoint(fxX, fxY, ccx, ccy, 0.92) || this.standPoint(fxX, fxY, e.x, e.y, 1.0);
+    if (!p) {
+      this.returnHaul(e, city);
+      this.restInPlace(e, '', 0.3, 0.8);
+      return;
+    }
+    const cell = clamp(Math.floor(p.y), 0, S - 1) * S + clamp(Math.floor(p.x), 0, S - 1);
+    this.beginTravel(e, p.x, p.y, 'deliver', 'haul', cell);
+  }
+
+  private deliverHaul(e: Entity, city: City): void {
+    const b = e.jobIdx >= 0 ? city.buildings[e.jobIdx] : undefined;
+    const kind = CARRY_KIND[e.haulKind];
+    if (kind && e.haulAmt > 0) {
+      if (b && !b.built) {
+        b.got = b.got || {};
+        b.got[kind] = (b.got[kind] || 0) + e.haulAmt;
+        this.game.fx?.burstAt(e.x, e.y, 'spark', 0.4);
+      } else {
+        this.game.civs.addCityRes(city, kind, e.haulAmt);
+      }
+    }
+    e.haulAmt = 0;
+    e.haulKind = 0;
+    e.carry = CARRY_NONE;
+    e.jobIdx = -1;
+  }
+
+  private returnHaul(e: Entity, city: City): void {
+    const kind = CARRY_KIND[e.haulKind];
+    if (kind && e.haulAmt > 0) this.game.civs.addCityRes(city, kind, e.haulAmt);
+    e.haulAmt = 0;
+    e.haulKind = 0;
     e.carry = CARRY_NONE;
   }
 
   private finishWork(e: Entity, city: City, civ: Civ, tick: number): void {
     const w = this.w;
     const S = w.size;
+    const tr = RACE_TRAITS[civ.race];
     const task = (e.task || '') as TaskKind;
     e.fxT = 0;
     switch (task) {
       case 'chop': {
-        if (e.targetCell >= 0) {
+        if (e.targetCell >= 0 && this.fellWoodTree(e.targetCell, tick, e)) {
           const cell = e.targetCell;
-          if (this.fellWoodTree(cell, tick)) {
-            this.game.fx?.burstAt((cell % S) + 0.5, ((cell / S) | 0) + 0.5, 'debris', 0.65);
+          this.game.fx?.burstAt((cell % S) + 0.5, ((cell / S) | 0) + 0.5, 'debris', 0.65);
+          e.carry = CARRY.WOOD;
+          e.haulAmt = (CARRY_AMOUNT.wood || 5) * tr.woodYield;
+          this.startDeliver(e, city);
+        } else {
+          this.restInPlace(e, '', 0.3, 0.8);
+        }
+        break;
+      }
+      case 'mine': {
+        let kind: keyof ResourceStock = 'stone';
+        let amt = (CARRY_AMOUNT.stone || 4) * tr.stoneYield;
+        if (e.jobIdx >= 0) {
+          const b = city.buildings[e.jobIdx];
+          if (b && b.type === 'mine' && b.built && !b.depleted) {
+            const ore = b.ore || 'stone';
+            kind = ore;
+            amt = (CARRY_AMOUNT[ore] || 3) * (ore === 'stone' ? tr.stoneYield : tr.minYield);
+            b.reserve = Math.max(0, (b.reserve ?? 0) - 1);
+            if (b.reserve <= 0) {
+              b.depleted = true;
+              logCity(city, w, `Рудник (${ORE_NAMES[ore].toLowerCase()}) выработан.`);
+              const bx = city.cx + 0.5 + b.ox;
+              const by = city.cy + 0.5 + b.oz;
+              this.game.fx?.burstAt(bx, by, 'smoke', 0.5);
+            }
+          } else {
+            e.jobIdx = -1;
           }
         }
-        e.carry = CARRY_WOOD;
+        e.carry = CARRY_OF[kind];
+        e.haulAmt = Math.max(1, amt);
         this.startDeliver(e, city);
         break;
       }
-      case 'mine':
-        e.carry = CARRY_STONE;
+      case 'farm': {
+        let onFarm = false;
+        for (const b of city.buildings) {
+          if (b.type === 'farm' && b.built && this.buildingCell(city, b) === e.targetCell) {
+            onFarm = true;
+            break;
+          }
+        }
+        e.carry = CARRY.FOOD;
+        e.haulAmt = (onFarm ? 1.8 : 0.9) * tr.foodYield;
         this.startDeliver(e, city);
         break;
-      case 'farm':
-        city.food = Math.min(city.foodCap, city.food + 1.2);
-        e.carry = CARRY_FOOD;
+      }
+      case 'berries': {
+        e.carry = CARRY.FOOD;
+        e.haulAmt = 1.4 * tr.foodYield;
         this.startDeliver(e, city);
         break;
-      case 'berries':
-        city.food = Math.min(city.foodCap, city.food + 1.4);
-        e.carry = CARRY_FOOD;
+      }
+      case 'fish': {
+        const hasDock = city.buildings.some((b) => b.type === 'dock' && b.built);
+        e.carry = CARRY.FOOD;
+        e.haulAmt = (2.2 + (hasDock ? 0.8 : 0)) * tr.foodYield;
         this.startDeliver(e, city);
         break;
+      }
+      case 'hunt': {
+        const t = this.byId.get(e.targetId);
+        e.targetId = 0;
+        if (t && t.alive && t.kind === 'animal' && Math.hypot(t.x - e.x, t.y - e.y) < 2.4) {
+          const base = t.species === 'deer' ? 9 : t.species === 'sheep' ? 6 : t.species === 'horse' ? 7 : 3.5;
+          this.game.fx?.burstAt(t.x, t.y, 'smoke', 0.5);
+          this.killEntity(t, 'hunted');
+          e.carry = CARRY.FOOD;
+          e.haulAmt = base * tr.huntYield;
+          this.startDeliver(e, city);
+        } else {
+          this.restInPlace(e, '', 0.3, 0.8);
+        }
+        break;
+      }
+      case 'trade': {
+        const gold = 1.1 + (city.official ? city.level : 0) * 0.25;
+        this.game.civs.addCityRes(city, 'gold', gold);
+        this.game.fx?.burstAt(e.x, e.y, 'spark', 0.4);
+        this.restInPlace(e, '', 0.5, 1.2);
+        break;
+      }
       case 'water':
-        e.carry = CARRY_WATER;
-        this.startDeliver(e, city);
+        this.restInPlace(e, '', 0.4, 1.0);
         break;
+      case 'build':
       default:
-        this.restInPlace(e, '', 0.3, 0.9);
+        this.restInPlace(e, '', 0.25, 0.7);
         break;
     }
   }
@@ -1246,6 +1740,24 @@ export class EntitySystem {
     if (task === 'deliver') {
       this.depositCarry(e, city, civ);
       this.restInPlace(e, '', 0.4, 1.1);
+      return;
+    }
+    if (task === 'pickup') {
+      this.arrivePickup(e, city, civ);
+      return;
+    }
+    if (task === 'haul') {
+      this.deliverHaul(e, city);
+      this.restInPlace(e, '', 0.15, 0.45);
+      return;
+    }
+    if (task === 'explore') {
+      if (city.official && Math.hypot(e.x - (city.cx + 0.5), e.y - (city.cy + 0.5)) > 9) {
+        // scouted far lands help the settlement decide on a new colony site
+        city.nextSettle = Math.max(this.w.tick, city.nextSettle - 30);
+        this.game.fx?.burstAt(e.x, e.y, 'spark', 0.35);
+      }
+      this.restInPlace(e, 'explore', 1.2, 2.4);
       return;
     }
     switch (task) {
@@ -1274,9 +1786,19 @@ export class EntitySystem {
         e.timer = 2.2 + Math.random() * 1.0;
         e.fxT = 0.05;
         break;
+      case 'fish':
+        e.state = 'work';
+        e.timer = 2.6 + Math.random() * 1.4;
+        e.fxT = 0.05;
+        break;
       case 'water':
         e.state = 'work';
         e.timer = 1.6 + Math.random() * 0.8;
+        e.fxT = 0.05;
+        break;
+      case 'trade':
+        e.state = 'work';
+        e.timer = 3.0 + Math.random() * 2.0;
         e.fxT = 0.05;
         break;
       case 'social': {
@@ -1303,6 +1825,14 @@ export class EntitySystem {
     if (!city) {
       this.restInPlace(e, '', 2, 4);
       return;
+    }
+    const def = SPECIES[civ.race];
+    const child = e.age < CHILD_AGE;
+    if (child) {
+      const s = def.scale * (0.68 + 0.32 * Math.min(1, e.age / CHILD_AGE));
+      if (e.scale < s) e.scale = s;
+    } else if (e.scale !== def.scale) {
+      e.scale = def.scale;
     }
     const task = (e.task || '') as TaskKind;
 
@@ -1344,7 +1874,8 @@ export class EntitySystem {
         }
         return;
       }
-      this.planVillager(e, city, civ);
+      if (child) this.planChild(e, city);
+      else this.planVillager(e, city, civ);
       return;
     }
 
@@ -1357,24 +1888,252 @@ export class EntitySystem {
       return;
     }
 
+    // hunter pursues a live animal instead of a fixed point
+    if (task === 'hunt') {
+      e.timer -= dt;
+      const prey = this.byId.get(e.targetId);
+      if (!prey || !prey.alive || prey.kind !== 'animal' || e.timer <= 0) {
+        this.restInPlace(e, '', 0.3, 0.8);
+        return;
+      }
+      const d = Math.hypot(prey.x - e.x, prey.y - e.y);
+      if (d < 1.1) {
+        e.state = 'work';
+        e.tx = prey.x;
+        e.ty = prey.y;
+        e.timer = 1.2 + Math.random() * 0.7;
+        e.fxT = 0.05;
+        e.moving = false;
+        return;
+      }
+      this.moveTowards(e, prey.x, prey.y, dt, 1.12);
+      return;
+    }
+
     // walk / run / deliver: hold one destination until arrival, bail out only when truly stuck
     const mult = e.state === 'deliver' ? 1.02 : e.state === 'run' ? 1.3 : task === 'stroll' || task === 'home' ? 0.9 : 0.95;
-    const arrived = this.moveTowards(e, e.tx, e.ty, dt, mult);
+    const arrived = this.followTravel(e, dt, mult);
     if (arrived) {
       this.onArrive(e, city, civ);
       return;
     }
-    const dNow = Math.hypot(e.tx - e.x, e.ty - e.y);
+    const dNow = this.travelMetric(e);
     if (dNow < (e.bestDist ?? 999) - 0.25) {
       e.bestDist = dNow;
       e.stuckT = 0;
     } else {
       e.stuckT = (e.stuckT || 0) + dt;
       if (e.stuckT > 3.5) {
-        if (e.state === 'deliver') this.depositCarry(e, city, civ);
+        if (e.state === 'deliver' && task === 'haul') this.returnHaul(e, city);
+        else if (e.state === 'deliver') this.depositCarry(e, city, civ);
         this.restInPlace(e, '', 0.2, 0.6);
       }
     }
+  }
+
+  // ---------------- nomads (no settlement yet) ----------------
+  private updateNomad(e: Entity, tick: number, dt: number): void {
+    const task = (e.task || '') as TaskKind;
+    if (e.think-- <= 0) {
+      e.think = 10 + ((e.id * 5) % 8);
+      let bear: Entity | null = null;
+      let bd = VILLAGER_BEAST_SENSE;
+      this.forEachInRadius(e.x, e.y, VILLAGER_BEAST_SENSE, (o, d) => {
+        if (o.alive && o.kind === 'animal' && o.species === 'bear' && d < bd) {
+          bd = d;
+          bear = o;
+        }
+      });
+      if (bear) {
+        const b = bear as Entity;
+        const fp = this.fleePoint(e, b.x, b.y, 8.5);
+        e.tx = fp.x;
+        e.ty = fp.y;
+        e.state = 'flee';
+        e.timer = 2.8 + Math.random() * 0.9;
+        e.task = '';
+        e.targetCell = -1;
+        e.targetId = 0;
+        e.stuckT = 0;
+        e.bestDist = 999;
+        e.hasWork = false;
+        e.moving = true;
+        e.think = 6;
+        return;
+      }
+      if (e.state !== 'flee' && e.state !== 'work' && this.game.civs.tryFoundFromNomads(e)) return;
+    }
+
+    if (e.state === 'flee') {
+      e.timer -= dt;
+      this.moveTowards(e, e.tx, e.ty, dt, 1.5);
+      if (e.timer <= 0) this.restInPlace(e, '', 0.3, 0.9);
+      return;
+    }
+
+    if (e.state === 'idle' || e.state === 'talk') {
+      if (e.timer > 0) {
+        e.timer -= dt;
+        e.moving = false;
+        if (e.state === 'talk' && e.targetId) {
+          const p = this.byId.get(e.targetId);
+          if (p && p.alive) e.dir = Math.atan2(p.x - e.x, p.y - e.y);
+        }
+        return;
+      }
+      this.planNomad(e);
+      return;
+    }
+
+    if (e.state === 'work') {
+      e.moving = false;
+      e.timer -= dt;
+      this.workFx(e, task, dt);
+      if (e.timer > 0) return;
+      this.finishNomadWork(e, task);
+      return;
+    }
+
+    const arrived = this.followTravel(e, dt, e.state === 'run' ? 1.05 : 0.8);
+    if (arrived) {
+      e.moving = false;
+      e.stuckT = 0;
+      e.bestDist = 999;
+      e.hasWork = false;
+      if (task === 'chop' || task === 'berries') {
+        e.state = 'work';
+        e.timer = 2.2 + Math.random() * 1.4;
+        e.fxT = 0.05;
+      } else if (task === 'social') {
+        e.state = 'talk';
+        e.timer = 1.2 + Math.random() * 1.4;
+        const p = this.byId.get(e.targetId);
+        if (p && p.alive) e.dir = Math.atan2(p.x - e.x, p.y - e.y);
+      } else {
+        this.restInPlace(e, '', 1.0 + Math.random() * 1.4, 2.2 + Math.random() * 1.8);
+      }
+      return;
+    }
+    const dNow = this.travelMetric(e);
+    if (dNow < (e.bestDist ?? 999) - 0.25) {
+      e.bestDist = dNow;
+      e.stuckT = 0;
+    } else {
+      e.stuckT = (e.stuckT || 0) + dt;
+      if (e.stuckT > 3.5) this.restInPlace(e, '', 0.2, 0.6);
+    }
+    void tick;
+  }
+
+  private planNomad(e: Entity): void {
+    const w = this.w;
+    const S = w.size;
+    const night = w.timeOfDay < 0.23 || w.timeOfDay > 0.8;
+    if (night && Math.random() < 0.85) {
+      this.restInPlace(e, '', 4, 8);
+      return;
+    }
+    // companions of the same race keep together
+    let sx = 0;
+    let sy = 0;
+    let n = 0;
+    this.forEachInRadius(e.x, e.y, 13, (o) => {
+      if (o.alive && o.kind === 'villager' && o.civId < 0 && o.species === e.species) {
+        sx += o.x;
+        sy += o.y;
+        n++;
+      }
+    });
+    const roll = Math.random();
+    // gather firewood on the way
+    if (roll < 0.3 && (e.invWood || 0) < 4) {
+      const cell = this.findCellNear(e.x, e.y, 4, (i) => {
+        if (!this.passCell(i)) return false;
+        const list = w.treesByCell[i];
+        if (!list) return false;
+        for (let k = 0; k < list.length; k++) if (EntitySystem.isWoodTree(list[k].kind)) return true;
+        return false;
+      });
+      if (cell >= 0) {
+        const fxX = (cell % S) + 0.5;
+        const fxY = ((cell / S) | 0) + 0.5;
+        const p = this.standPoint(fxX, fxY, e.x, e.y, 0.72) || this.standPoint(fxX, fxY, e.x, e.y, 0.9);
+        if (p) {
+          this.beginTravel(e, p.x, p.y, 'walk', 'chop', cell);
+          return;
+        }
+      }
+    }
+    // forage berries
+    if (roll < 0.48 && (e.invFood || 0) < 5) {
+      const cell = this.findCellNear(e.x, e.y, 5, (i) => {
+        if (!this.passCell(i)) return false;
+        const list = w.treesByCell[i];
+        if (!list) return false;
+        for (let k = 0; k < list.length; k++) if (list[k].kind === TreeKind.Bush) return true;
+        return false;
+      });
+      if (cell >= 0) {
+        const fxX = (cell % S) + 0.5;
+        const fxY = ((cell / S) | 0) + 0.5;
+        const p = this.standPoint(fxX, fxY, e.x, e.y, 0.72);
+        if (p) {
+          this.beginTravel(e, p.x, p.y, 'walk', 'berries', cell);
+          return;
+        }
+      }
+    }
+    // talk to a companion
+    if (roll < 0.6 && n > 1) {
+      let mate: Entity | null = null;
+      this.forEachInRadius(e.x, e.y, 7, (o) => {
+        if (mate || o.id === e.id || !o.alive) return;
+        if (o.kind !== 'villager' || o.civId >= 0 || o.species !== e.species || o.state === 'flee') return;
+        if (Math.random() < 0.5) mate = o;
+      });
+      const m = mate as Entity | null;
+      if (m) {
+        const ang = Math.random() * Math.PI * 2;
+        const px = m.x + Math.cos(ang) * 0.9;
+        const py = m.y + Math.sin(ang) * 0.9;
+        if (this.passableAt(px, py)) {
+          this.beginTravel(e, px, py, 'walk', 'social', -1);
+          e.targetId = m.id;
+          return;
+        }
+      }
+    }
+    // wander around the group centroid
+    const bx = n > 1 ? sx / n : e.x;
+    const by = n > 1 ? sy / n : e.y;
+    for (let k = 0; k < 8; k++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = n > 1 ? 1.5 + Math.random() * 4 : 3 + Math.random() * 5;
+      const px = clamp(bx + Math.cos(a) * r, 1.5, S - 1.5);
+      const py = clamp(by + Math.sin(a) * r, 1.5, S - 1.5);
+      if (this.passableAt(px, py)) {
+        const cell = clamp(Math.floor(py), 0, S - 1) * S + clamp(Math.floor(px), 0, S - 1);
+        this.beginTravel(e, px, py, k < 2 && Math.random() < 0.4 ? 'run' : 'walk', '', cell);
+        return;
+      }
+    }
+    this.restInPlace(e, '', 0.8, 1.8);
+  }
+
+  private finishNomadWork(e: Entity, task: TaskKind): void {
+    const w = this.w;
+    const S = w.size;
+    e.fxT = 0;
+    if (task === 'chop') {
+      if (e.targetCell >= 0 && this.fellWoodTree(e.targetCell, w.tick, e)) {
+        this.game.fx?.burstAt((e.targetCell % S) + 0.5, ((e.targetCell / S) | 0) + 0.5, 'debris', 0.55);
+        e.invWood = Math.min(6, (e.invWood || 0) + 1);
+      }
+    } else if (task === 'berries') {
+      this.game.fx?.burstAt(e.x, e.y, 'spark', 0.25);
+      e.invFood = Math.min(6, (e.invFood || 0) + 1.2);
+    }
+    this.restInPlace(e, '', 0.3, 0.8);
   }
 
   private updateSoldier(e: Entity, tick: number, dt: number, civ: Civ): void {

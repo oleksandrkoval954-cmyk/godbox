@@ -17,8 +17,14 @@ export class World {
   /** 255 = natural biome, otherwise forced Biome id */
   override = new Uint8Array(TILES).fill(255);
   veg = new Float32Array(TILES);
-  /** 0 = unowned, otherwise civId + 1 */
+  /** 0 = unowned, otherwise civId + 1 (state-level territory) */
   owner = new Int16Array(TILES);
+  /** 0 = unowned, otherwise cityId + 1 (settlement-level territory) */
+  cityOwner = new Int16Array(TILES);
+  /** mineral richness 0..1 computed lazily by CivSystem */
+  ore = new Float32Array(TILES);
+  oreReady = false;
+  territoryVersion = 0;
   lava = new Float32Array(TILES);
   fire = new Float32Array(TILES);
   snow = new Float32Array(TILES);
@@ -50,6 +56,8 @@ export class World {
   eventSeq = 1;
   /** linear RGB per civ id, registered by CivSystem for territory tinting */
   civColors: Record<number, [number, number, number]> = {};
+  /** linear RGB per city id, registered by CivSystem for territory overlay */
+  cityColors: Record<number, [number, number, number]> = {};
 
   get day(): number {
     return Math.floor(this.tick / TICKS_PER_DAY);

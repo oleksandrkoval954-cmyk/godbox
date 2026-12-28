@@ -501,6 +501,118 @@ function buildDock(): BuildingModel {
   return { base: merge(b), cloth: merge(c) };
 }
 
+function buildWarehouse(): BuildingModel {
+  const b: THREE.BufferGeometry[] = [];
+  const c: THREE.BufferGeometry[] = [];
+  b.push(place(box(0.86, 0.08, 0.72, '#8d8778'), 0, 0.04, 0));
+  b.push(place(box(0.78, 0.42, 0.62, '#b89b72'), 0, 0.29, 0));
+  for (let k = 0; k < 3; k++) b.push(place(box(0.8, 0.03, 0.64, '#8a6e4a'), 0, 0.14 + k * 0.13, 0));
+  b.push(place(box(0.3, 0.3, 0.04, '#5a3d25'), 0, 0.23, 0.33));
+  b.push(place(box(0.03, 0.3, 0.05, '#3f2c1c'), 0, 0.23, 0.34));
+  // crates by the gate
+  b.push(place(box(0.14, 0.14, 0.14, '#c9a05c'), -0.42, 0.11, 0.36));
+  b.push(place(box(0.12, 0.12, 0.12, '#a87f4a'), -0.42, 0.24, 0.36, 0, 0.3, 0));
+  b.push(place(box(0.16, 0.12, 0.14, '#b08a50'), 0.4, 0.1, 0.36));
+  c.push(place(cone(0.66, 0.36, 4, '#ffffff'), 0, 0.68, 0, 0, Math.PI / 4, 0, 1.05, 1, 0.9));
+  return { base: merge(b), cloth: merge(c) };
+}
+
+function buildSawmill(): BuildingModel {
+  const b: THREE.BufferGeometry[] = [];
+  const c: THREE.BufferGeometry[] = [];
+  b.push(place(box(0.86, 0.07, 0.74, '#6b5a44'), 0, 0.035, 0));
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) b.push(place(box(0.07, 0.42, 0.07, '#6e4f33'), sx * 0.34, 0.25, sz * 0.28));
+  b.push(place(box(0.76, 0.05, 0.06, '#5a4029'), 0, 0.46, 0.28));
+  b.push(place(box(0.76, 0.05, 0.06, '#5a4029'), 0, 0.46, -0.28));
+  // saw bench + blade
+  b.push(place(box(0.36, 0.05, 0.2, '#c9a26a'), 0.04, 0.24, 0.05));
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) b.push(place(box(0.04, 0.22, 0.04, '#5a4029'), 0.04 + sx * 0.15, 0.11, 0.05 + sz * 0.07));
+  b.push(place(cyl(0.11, 0.11, 0.02, 10, '#c9d1d9'), 0.04, 0.32, 0.05, Math.PI / 2, 0, 0));
+  // log pile
+  for (let k = 0; k < 3; k++) {
+    b.push(place(cyl(0.06, 0.06, 0.36, 6, '#8a5f3a'), -0.24, 0.09 + (k === 2 ? 0.1 : 0), -0.28 + (k % 2) * 0.11, 0, 0, Math.PI / 2));
+  }
+  // stacked planks
+  for (let k = 0; k < 3; k++) b.push(place(box(0.3, 0.04, 0.09, '#d9b47c'), 0.26, 0.08 + k * 0.05, -0.28, 0, 0.12 * k, 0));
+  c.push(place(cone(0.58, 0.3, 4, '#ffffff'), 0, 0.66, 0, 0, Math.PI / 4, 0, 1.05, 1, 0.86));
+  return { base: merge(b), cloth: merge(c) };
+}
+
+function buildWorkshop(): BuildingModel {
+  const b: THREE.BufferGeometry[] = [];
+  const c: THREE.BufferGeometry[] = [];
+  b.push(place(box(0.84, 0.08, 0.7, '#8d8778'), 0, 0.04, 0));
+  b.push(place(box(0.64, 0.38, 0.54, '#c9b591'), 0, 0.27, -0.04));
+  b.push(place(box(0.07, 0.4, 0.07, '#6e4f33'), -0.3, 0.28, 0.24));
+  b.push(place(box(0.07, 0.4, 0.07, '#6e4f33'), 0.3, 0.28, 0.24));
+  b.push(place(box(0.16, 0.2, 0.04, '#5a3d25'), -0.16, 0.19, 0.25));
+  b.push(place(box(0.14, 0.11, 0.03, '#7fa6bd'), 0.14, 0.3, 0.25));
+  // anvil
+  b.push(place(box(0.1, 0.14, 0.1, '#3d424a'), 0.32, 0.11, 0.34));
+  b.push(place(box(0.22, 0.07, 0.1, '#4a4f58'), 0.32, 0.22, 0.34));
+  b.push(place(box(0.07, 0.07, 0.11, '#4a4f58'), 0.43, 0.23, 0.34));
+  // tool rack
+  b.push(place(box(0.05, 0.34, 0.05, '#5a4029'), -0.36, 0.2, 0.32));
+  b.push(place(box(0.24, 0.04, 0.04, '#5a4029'), -0.28, 0.36, 0.32));
+  b.push(place(cyl(0.015, 0.015, 0.22, 4, '#c9d1d9'), -0.3, 0.28, 0.33, 0, 0, 0.12));
+  b.push(place(cyl(0.015, 0.015, 0.2, 4, '#c9d1d9'), -0.22, 0.29, 0.33, 0, 0, -0.1));
+  c.push(place(cone(0.6, 0.34, 4, '#ffffff'), 0, 0.64, -0.02, 0, Math.PI / 4, 0, 1.05, 1, 0.9));
+  return { base: merge(b), cloth: merge(c) };
+}
+
+function buildForge(): BuildingModel {
+  const b: THREE.BufferGeometry[] = [];
+  const c: THREE.BufferGeometry[] = [];
+  b.push(place(box(0.86, 0.09, 0.74, '#6f6a63'), 0, 0.045, 0));
+  // stone furnace
+  b.push(place(box(0.46, 0.5, 0.42, '#7f7a72'), -0.08, 0.33, -0.04));
+  b.push(place(box(0.5, 0.08, 0.46, '#8f8a82'), -0.08, 0.6, -0.04));
+  // glowing fire mouth
+  b.push(place(box(0.22, 0.18, 0.04, '#ff7a2a'), -0.08, 0.3, 0.19));
+  b.push(place(box(0.12, 0.1, 0.05, '#ffd36a'), -0.08, 0.28, 0.2));
+  // chimney
+  b.push(place(box(0.2, 0.62, 0.2, '#6e6a63'), -0.08, 0.94, -0.14));
+  b.push(place(box(0.26, 0.07, 0.26, '#5c5852'), -0.08, 1.26, -0.14));
+  // anvil
+  b.push(place(box(0.1, 0.14, 0.1, '#3d424a'), 0.3, 0.16, 0.24));
+  b.push(place(box(0.22, 0.07, 0.1, '#4a4f58'), 0.3, 0.26, 0.24));
+  b.push(place(box(0.07, 0.07, 0.11, '#4a4f58'), 0.41, 0.27, 0.24));
+  // coal pile
+  b.push(place(dode(0.12, '#26262a'), 0.3, 0.14, -0.24, 0.4, 0.2, 0, 1, 0.7, 1));
+  c.push(place(cone(0.42, 0.2, 4, '#ffffff'), -0.08, 0.68, -0.04, 0, Math.PI / 4, 0, 1, 1, 0.85));
+  return { base: merge(b), cloth: merge(c) };
+}
+
+function buildMarket(): BuildingModel {
+  const b: THREE.BufferGeometry[] = [];
+  const c: THREE.BufferGeometry[] = [];
+  b.push(place(box(0.88, 0.07, 0.78, '#9a8f7a'), 0, 0.035, 0));
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) b.push(place(box(0.06, 0.42, 0.06, '#6b4a2f'), sx * 0.32, 0.24, sz * 0.26));
+  b.push(place(box(0.66, 0.18, 0.14, '#a87f4a'), 0, 0.16, 0.24));
+  b.push(place(box(0.66, 0.14, 0.14, '#8a6a3e'), 0, 0.14, -0.24));
+  // goods on the counter
+  b.push(place(ico(0.06, '#d94a3a', 0), -0.22, 0.3, 0.24));
+  b.push(place(ico(0.06, '#e8c554', 0), -0.06, 0.3, 0.24));
+  b.push(place(ico(0.06, '#5fae4f', 0), 0.1, 0.3, 0.24));
+  b.push(place(box(0.12, 0.08, 0.1, '#c9a05c'), 0.26, 0.29, 0.24));
+  b.push(place(box(0.14, 0.12, 0.12, '#c9a05c'), -0.24, 0.27, -0.24));
+  b.push(place(box(0.1, 0.1, 0.1, '#b8904f'), -0.05, 0.26, -0.24));
+  // canopies (cloth)
+  c.push(place(box(0.78, 0.04, 0.42, '#ffffff'), 0, 0.52, 0.12, 0.18, 0, 0));
+  c.push(place(box(0.78, 0.04, 0.42, '#ffffff'), 0, 0.52, -0.14, -0.18, 0, 0));
+  // banner
+  c.push(place(box(0.02, 0.3, 0.02, '#c9c1b0'), 0.34, 0.62, 0.3));
+  c.push(place(box(0.14, 0.1, 0.02, '#ffffff'), 0.41, 0.72, 0.3));
+  return { base: merge(b), cloth: merge(c) };
+}
+
+function buildRoad(): BuildingModel {
+  const b: THREE.BufferGeometry[] = [];
+  b.push(place(box(0.62, 0.06, 0.58, '#9a917f'), 0, 0.03, 0));
+  b.push(place(box(0.44, 0.07, 0.4, '#8a8170'), 0, 0.032, 0, 0, 0.06, 0));
+  return { base: merge(b) };
+}
+
 export const BUILDING_MODELS: Record<BuildingType, BuildingModel> = {
   townhall: buildTownhall(),
   house: buildHouse(),
@@ -510,6 +622,12 @@ export const BUILDING_MODELS: Record<BuildingType, BuildingModel> = {
   farm: buildFarm(),
   mine: buildMine(),
   dock: buildDock(),
+  warehouse: buildWarehouse(),
+  sawmill: buildSawmill(),
+  workshop: buildWorkshop(),
+  forge: buildForge(),
+  market: buildMarket(),
+  road: buildRoad(),
 };
 
 // ============================================================

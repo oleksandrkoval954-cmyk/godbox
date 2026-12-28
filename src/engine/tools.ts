@@ -35,10 +35,10 @@ export const TOOL_DEFS: ToolDef[] = [
   { id: 'horse', cats: ['animals'], name: 'Лошадь', icon: 'horse', click: true, cooldown: 0.14, desc: 'Быстрое стадное животное открытых равнин.' },
   { id: 'sheep', cats: ['animals'], name: 'Овца', icon: 'sheep', click: true, cooldown: 0.12, desc: 'Мирное стадное животное лугов и предгорий.' },
   // ---- races ----
-  { id: 'human', cats: ['races'], name: 'Люди', icon: 'human', click: true, cooldown: 0.5, desc: 'Основывают королевство на новом месте. Рядом со своим городом — приводят новых жителей.', accent: '#3e8ef7' },
-  { id: 'elf', cats: ['races'], name: 'Эльфы', icon: 'elf', click: true, cooldown: 0.5, desc: 'Долгоживущий народ лесов. Основывают поселение или пополняют свой город.', accent: '#2fa867' },
-  { id: 'dwarf', cats: ['races'], name: 'Гномы', icon: 'dwarf', click: true, cooldown: 0.5, desc: 'Искусные горняки и строители. Любят горы и холмы.', accent: '#f5a524' },
-  { id: 'orc', cats: ['races'], name: 'Орки', icon: 'orc', click: true, cooldown: 0.5, desc: 'Воинственная орда. Быстро размножаются и часто воюют.', accent: '#e5484d' },
+  { id: 'human', cats: ['races'], name: 'Люди', icon: 'human', click: true, cooldown: 0.5, desc: 'Универсальный народ. Призывает странников: они собираются в группы, сами ищут место, добывают дерево и камень и строят первую ратушу.', accent: '#3e8ef7' },
+  { id: 'elf', cats: ['races'], name: 'Эльфы', icon: 'elf', click: true, cooldown: 0.5, desc: 'Лесной народ. Странники селятся у лесов, строят деревянные дома и берегут природу.', accent: '#2fa867' },
+  { id: 'dwarf', cats: ['races'], name: 'Гномы', icon: 'dwarf', click: true, cooldown: 0.5, desc: 'Горный народ. Странники ищут горы и руду, славятся каменным зодчеством и шахтами.', accent: '#f5a524' },
+  { id: 'orc', cats: ['races'], name: 'Орки', icon: 'orc', click: true, cooldown: 0.5, desc: 'Суровые воители. Странники строят крепкие дома, быстро размножаются и часто воюют.', accent: '#e5484d' },
   // ---- weather ----
   { id: 'rain', cats: ['weather'], name: 'Дождь', icon: 'rain', brush: true, desc: 'Проливной дождь: увлажняет землю, тушит пожары, питает растения.' },
   { id: 'snow', cats: ['weather'], name: 'Снег', icon: 'snow', brush: true, desc: 'Снегопад: укрывает землю снегом и понижает температуру.' },

@@ -286,6 +286,7 @@ const P: Record<string, ReactNode> = {
     </>
   ),
   close: <path d="M6 6l12 12M18 6L6 18" />,
+  flag: <path d="M6 21V4m0 0h11.5l-2.4 3.9 2.4 3.9H6" />,
   world: (
     <>
       <circle cx="12" cy="12" r="9" />

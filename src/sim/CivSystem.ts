@@ -1,35 +1,58 @@
 import {
-  ANIMAL_ORDER, Biome, CIV_PALETTE, QUALITY, RACES, RACE_ORDER, SEA_LEVEL, SPECIES, TICKS_PER_DAY, TILES, clamp, otherRaceRace,
+  ANIMAL_ORDER, Biome, CIV_PALETTE, QUALITY, RACES, RACE_ORDER, SEA_LEVEL, SPECIES, TICKS_PER_DAY, TILES, TreeKind, clamp, otherRaceRace,
   type RaceId,
 } from '../core/constants';
 import { hashString, mulberry32 } from '../core/noise';
 import type {
-  Building, BuildingType, City, CityStats, Civ, CivInfo, EventType, Relation, WarPlan,
+  Building, BuildingType, City, Civ, CivInfo, Entity, EventType, OreKind, Relation, ResourceStock, Role, WarPlan,
 } from '../core/types';
 import type { GameEngine } from '../engine/GameEngine';
 import { hexToLinear, recomputeColor } from '../world/BiomeSystem';
 import type { World } from '../world/World';
+import {
+  BUILDING_NAMES, CARRY_KIND, CHILD_AGE, HOUSE_SPECS, HOUSE_VARIANT_NAMES, RACE_TRAITS, resTotal, specFor,
+  emptyRes, emptyStats, houseCapacity, houseVariantFor, levelName, levelRequirements, logCity, obtainableRes, cityLabel,
+} from './Civic';
 import { ANIMAL_WEIGHTS } from './EntitySystem';
-import { randCityName, randCivName, randRuler } from './names';
-
-const BUILD_COST: Record<BuildingType, { wood: number; stone: number; gold: number }> = {
-  townhall: { wood: 0, stone: 0, gold: 0 },
-  house: { wood: 5, stone: 2, gold: 0 },
-  farm: { wood: 4, stone: 0, gold: 0 },
-  barracks: { wood: 10, stone: 6, gold: 8 },
-  tower: { wood: 4, stone: 10, gold: 4 },
-  temple: { wood: 8, stone: 8, gold: 12 },
-  mine: { wood: 8, stone: 4, gold: 6 },
-  dock: { wood: 8, stone: 2, gold: 4 },
-};
-
-function emptyStats(): CityStats {
-  return { cells: 0, grass: 0, forest: 0, swamp: 0, mountain: 0, water: 0, desert: 0, snow: 0, savanna: 0, jungle: 0, houses: 0, farms: 0, barracks: 0, temples: 0 };
-}
+import { randCityName, randCivName, randPersonName, randRuler } from './names';
+import { growTree } from '../world/WorldGenerator';
 
 export interface SpawnPeopleResult {
   ok: boolean;
   msg: string;
+}
+
+/** minimal nomads needed to group up and found a settlement */
+export const NOMAD_GROUP_MIN = 5;
+
+/** wood-yielding tree kinds (bushes, flowers and rocks do not count) */
+function isWoodKind(kind: number): boolean {
+  return kind === TreeKind.Broadleaf || kind === TreeKind.Pine || kind === TreeKind.Palm || kind === TreeKind.Dead;
+}
+
+function woodTreesAt(w: World, i: number): number {
+  const l = w.treesByCell[i];
+  if (!l) return 0;
+  let n = 0;
+  for (let k = 0; k < l.length; k++) if (isWoodKind(l[k].kind)) n++;
+  return n;
+}
+
+function shadeColor(hex: string, amt: number): string {
+  const n = parseInt(hex.slice(1), 16);
+  let r = (n >> 16) & 255;
+  let g = (n >> 8) & 255;
+  let b = n & 255;
+  if (amt >= 0) {
+    r = Math.round(r + (255 - r) * amt);
+    g = Math.round(g + (255 - g) * amt);
+    b = Math.round(b + (255 - b) * amt);
+  } else {
+    r = Math.round(r * (1 + amt));
+    g = Math.round(g * (1 + amt));
+    b = Math.round(b * (1 + amt));
+  }
+  return `#${((1 << 24) | (clamp(r, 0, 255) << 16) | (clamp(g, 0, 255) << 8) | clamp(b, 0, 255)).toString(16).slice(1)}`;
 }
 
 export class CivSystem {
@@ -74,7 +97,11 @@ export class CivSystem {
     this.visitVal = 0;
     this.rng = mulberry32(hashString(this.w.seed + '|civs'));
     this.w.civColors = {};
+    this.w.cityColors = {};
     this.w.owner.fill(0);
+    this.w.cityOwner.fill(0);
+    this.w.oreReady = false;
+    this.w.territoryVersion++;
   }
 
   rebuildMaps(): void {
@@ -87,9 +114,12 @@ export class CivSystem {
       this.w.civColors[c.id] = hexToLinear(c.color);
       this.nextCivId = Math.max(this.nextCivId, c.id + 1);
     }
+    this.w.cityColors = {};
     for (const c of this.cities) {
       this.cityById.set(c.id, c);
       this.nextCityId = Math.max(this.nextCityId, c.id + 1);
+      this.normalizeCity(c);
+      this.w.cityColors[c.id] = hexToLinear(c.color);
     }
     // relink shared relation objects
     for (const a of this.civs) {
@@ -108,6 +138,52 @@ export class CivSystem {
       }
     }
     this.compVer = -1;
+    this.ensureOre();
+    this.w.territoryVersion++;
+  }
+
+  /** fill defaults for saves created by older versions */
+  normalizeCity(city: City): void {
+    const civ = this.civById.get(city.civId);
+    const nCities = Math.max(1, civ ? civ.cities.length : 1);
+    if (!city.res) {
+      city.res = {
+        wood: Math.max(0, Math.round((civ?.wood ?? 0) / nCities)),
+        stone: Math.max(0, Math.round((civ?.stone ?? 0) / nCities)),
+        food: Math.max(0, Math.round((civ?.food ?? 0) / nCities)),
+        iron: 0, coal: 0, gold: 0,
+      };
+    }
+    city.res = { ...emptyRes(), ...city.res };
+    if (city.official === undefined) city.official = true;
+    if (city.level === undefined || city.level < (city.official ? 1 : 0)) city.level = city.official ? 1 : 0;
+    if (!city.color) city.color = civ ? (city.capital ? civ.color : shadeColor(civ.color, 0.14)) : '#8a8a8a';
+    if (!city.log) city.log = [];
+    if (!city.frontier) city.frontier = { n: 0, e: 0, s: 0, w: 0 };
+    if (city.stockCap === undefined) city.stockCap = 60;
+    city.adults = city.adults ?? 0;
+    city.children = city.children ?? 0;
+    city.workers = city.workers ?? 0;
+    city.warriors = city.warriors ?? 0;
+    city.territoryCells = city.territoryCells ?? 0;
+    city.occupiedCells = city.occupiedCells ?? 0;
+    city.freeCells = city.freeCells ?? 0;
+    if (city.food === undefined) city.food = city.res.food;
+    for (const b of city.buildings) {
+      if (b.type === 'house' && b.variant === undefined) b.variant = 1;
+      const sp = specFor(b.type, b.variant || 0);
+      if (!b.needs) b.needs = { ...sp.needs };
+      if (!b.got) {
+        b.got = { ...b.needs };
+        if (!b.built) b.progress = Math.max(b.progress || 0, 0.35);
+      }
+      if (b.type === 'mine' && !b.ore) {
+        const cell = this.cellOfBuilding(city, b);
+        b.ore = this.oreKindAt(cell);
+        b.reserve = b.reserve ?? Math.floor(80 + this.w.ore[cell] * 200);
+        b.maxReserve = b.maxReserve ?? b.reserve;
+      }
+    }
   }
 
   getCiv(id: number): Civ | undefined {
@@ -124,7 +200,26 @@ export class CivSystem {
 
   totalPop(): number {
     let n = 0;
-    for (const c of this.cities) n += c.pop;
+    for (const c of this.cities) {
+      const civ = this.civById.get(c.civId);
+      if (!civ || !civ.alive) continue;
+      n += c.pop;
+    }
+    const ents = this.game.entities.entities;
+    for (let k = 0; k < ents.length; k++) {
+      const e = ents[k];
+      if (e.alive && e.kind === 'villager' && e.civId < 0) n++;
+    }
+    return n;
+  }
+
+  countNomads(): number {
+    let n = 0;
+    const ents = this.game.entities.entities;
+    for (let k = 0; k < ents.length; k++) {
+      const e = ents[k];
+      if (e.alive && e.kind === 'villager' && e.civId < 0) n++;
+    }
     return n;
   }
 
@@ -142,6 +237,54 @@ export class CivSystem {
       c.history.push(ev);
       if (c.history.length > 80) c.history.splice(0, c.history.length - 80);
     }
+  }
+
+  // ---------------- ore & world helpers ----------------
+  ensureOre(): void {
+    const w = this.w;
+    if (w.oreReady) return;
+    w.oreReady = true;
+    const seed = hashString(w.seed + '|ore');
+    for (let i = 0; i < TILES; i++) {
+      if (w.isWater(i)) { w.ore[i] = 0; continue; }
+      const n = Math.sin(i * 12.9898 + seed * 0.0173) * 43758.5453;
+      const f = n - Math.floor(n);
+      const b = w.biome[i] as Biome;
+      let o = 0;
+      if (b === Biome.Mountain) o = 0.35 + f * 0.55;
+      else if (b === Biome.Ash) o = 0.3 + f * 0.4;
+      else if (b === Biome.Tundra) o = 0.14 + f * 0.32;
+      else if (b === Biome.Snow) o = 0.12 + f * 0.3;
+      else if (b === Biome.Savanna || b === Biome.Desert) o = f > 0.62 ? 0.14 + f * 0.32 : 0;
+      else o = f > 0.8 ? 0.1 + f * 0.28 : 0;
+      w.ore[i] = o;
+    }
+  }
+
+  oreKindAt(cell: number): OreKind {
+    const w = this.w;
+    const x = cell % w.size;
+    const y = (cell / w.size) | 0;
+    const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+    const f = n - Math.floor(n);
+    const rich = w.ore[cell] || 0;
+    if (rich >= 0.72) return f < 0.34 ? 'gold' : f < 0.66 ? 'iron' : f < 0.82 ? 'coal' : 'stone';
+    if (rich >= 0.48) return f < 0.42 ? 'iron' : f < 0.72 ? 'coal' : 'stone';
+    return f < 0.32 ? 'coal' : f < 0.58 ? 'iron' : 'stone';
+  }
+
+  private cellOfBuilding(city: City, b: Building): number {
+    const w = this.w;
+    const tx = clamp(Math.floor(city.cx + 0.5 + b.ox), 0, w.size - 1);
+    const ty = clamp(Math.floor(city.cy + 0.5 + b.oz), 0, w.size - 1);
+    return ty * w.size + tx;
+  }
+
+  private cellOf(buildings: Building[], city: City, ox: number, oz: number): number {
+    const w = this.w;
+    const tx = clamp(Math.floor(city.cx + 0.5 + ox), 0, w.size - 1);
+    const ty = clamp(Math.floor(city.cy + 0.5 + oz), 0, w.size - 1);
+    return ty * w.size + tx;
   }
 
   // ---------------- civ creation ----------------
@@ -175,10 +318,10 @@ export class CivSystem {
       cities: [],
       pop: 0,
       soldiers: 0,
-      gold: 35,
-      wood: 20,
-      stone: 12,
-      food: 30,
+      gold: 20,
+      wood: 0,
+      stone: 0,
+      food: 0,
       culture: 0,
       tech: 0,
       aggression: opts?.aggression ?? clamp(def.aggression + (rng() - 0.5) * 0.22, 0.05, 1),
@@ -208,259 +351,179 @@ export class CivSystem {
     return civ;
   }
 
-  // ---------------- city creation ----------------
+  // ---------------- territory helpers ----------------
   private claimTarget(city: City): number {
-    return 4.0 + city.level * 1.25 + Math.min(3.5, Math.sqrt(Math.max(0, city.pop)) * 0.32) + Math.min(1.2, city.stats.cells * 0.006);
+    const lvl = city.official ? city.level : 0;
+    return (city.official ? 4.4 + lvl * 1.25 : 3.2) + Math.min(3.2, Math.sqrt(Math.max(0, city.pop)) * 0.3) + Math.min(1.4, city.builtCount * 0.09);
   }
 
-  private placeBuildingSpot(city: City, minR: number, maxR: number): { ox: number; oz: number } {
+  private othersFor(city: City): { id: number; cx: number; cy: number; lim: number }[] {
+    const out: { id: number; cx: number; cy: number; lim: number }[] = [];
+    const rad = this.claimTarget(city);
+    for (const o of this.cities) {
+      if (o.id === city.id) continue;
+      const d = Math.hypot(o.cx - city.cx, o.cy - city.cy);
+      if (d > rad + 24) continue;
+      const orad = this.claimTarget(o);
+      out.push({ id: o.id, cx: o.cx, cy: o.cy, lim: Math.max(5.5, Math.min(rad, orad) + 1.2) });
+    }
+    return out;
+  }
+
+  private canClaim(city: City, i: number, others: { id: number; cx: number; cy: number; lim: number }[]): boolean {
     const w = this.w;
-    for (let k = 0; k < 28; k++) {
-      const a = this.rng() * Math.PI * 2;
-      const r = minR + this.rng() * Math.max(0.1, maxR - minR);
-      const ox = Math.cos(a) * r;
-      const oz = Math.sin(a) * r;
-      const tx = Math.floor(city.cx + 0.5 + ox);
-      const ty = Math.floor(city.cy + 0.5 + oz);
-      if (!w.inBounds(tx, ty)) continue;
-      const i = ty * w.size + tx;
-      if (!this.game.terrain.setPassableCheck(i)) continue;
-      if (w.lava[i] > 0.05 || w.fire[i] > 0.2) continue;
-      let clash = false;
-      for (const b of city.buildings) {
-        if (Math.hypot(b.ox - ox, b.oz - oz) < 0.82) {
-          clash = true;
-          break;
-        }
-      }
-      if (clash) continue;
-      return { ox, oz };
-    }
-    // fallback: spiral outward
-    for (let r = 1; r < 8; r += 0.7) {
-      const a = this.rng() * Math.PI * 2;
-      const ox = Math.cos(a) * r;
-      const oz = Math.sin(a) * r;
-      let clash = false;
-      for (const b of city.buildings) if (Math.hypot(b.ox - ox, b.oz - oz) < 0.7) clash = true;
-      if (!clash) return { ox, oz };
-    }
-    return { ox: minR, oz: 0 };
-  }
-
-  foundCity(civ: Civ, cx: number, cy: number, opts?: { capital?: boolean; pop?: number; noSpawn?: boolean; silent?: boolean }): City | null {
-    const w = this.w;
-    const S = w.size;
-    cx = clamp(Math.floor(cx), 1, S - 2);
-    cy = clamp(Math.floor(cy), 1, S - 2);
-    let ci = cy * S + cx;
-    if (!this.game.terrain.setPassableCheck(ci)) {
-      const alt = this.game.entities.findNearestPassable(cx + 0.5, cy + 0.5, 4);
-      if (alt < 0) return null;
-      ci = alt;
-      cx = alt % S;
-      cy = (alt / S) | 0;
-    }
-    const id = this.nextCityId++;
-    const city: City = {
-      id,
-      civId: civ.id,
-      name: randCityName(this.rng, civ.race),
-      cx,
-      cy,
-      radius: 4,
-      level: 1,
-      pop: 0,
-      food: 25,
-      foodCap: 60,
-      foodRate: 0,
-      eatRate: 0,
-      growthAcc: 0,
-      happiness: 62,
-      buildings: [],
-      builtCount: 0,
-      capital: false,
-      foundedTick: w.tick,
-      hp: 120,
-      maxHp: 120,
-      defense: 0,
-      expandAcc: 0,
-      buildTimer: 0,
-      starving: 0,
-      underSiege: 0,
-      lastSiegeTick: -999,
-      stats: emptyStats(),
-      statsTick: -999,
-      nextSettle: w.tick + 500,
-      unhappyTicks: 0,
-    };
-    const addB = (type: BuildingType, ox: number, oz: number, built: boolean): void => {
-      city.buildings.push({ type, ox, oz, rot: -(this.rng() - 0.5) * 0.5, progress: built ? 1 : 0, built, seed: this.rng() });
-    };
-    addB('townhall', 0, 0, true);
-    if (opts?.capital === false) {
-      addB('house', 1.4, 0.6, true);
-      addB('farm', -1.5, 0.9, true);
-    } else {
-      addB('house', 1.4, 0.6, true);
-      addB('house', -1.4, -0.7, true);
-      addB('farm', -1.5, 1.1, true);
-      addB('farm', 1.2, -1.6, true);
-    }
-    city.builtCount = city.buildings.length;
-    this.cities.push(city);
-    this.cityById.set(id, city);
-    civ.cities.push(id);
-    if (civ.capital < 0 || opts?.capital) {
-      if (civ.capital >= 0) {
-        const old = this.cityById.get(civ.capital);
-        if (old) old.capital = false;
-      }
-      civ.capital = id;
-      city.capital = true;
-    }
-    // initial territory
-    for (let k = 0; k < 8; k++) this.claimPulse(city);
-    this.recountCity(city);
-    city.radius = this.claimTarget(city);
-    const initialPop = opts?.pop ?? 7;
-    if (!opts?.noSpawn) {
-      for (let k = 0; k < initialPop; k++) {
-        this.spawnVillager(civ, city);
-      }
-    }
-    if (!opts?.silent) {
-      if (city.capital) {
-        this.emit(civ, 'founded', `Основано государство ${civ.name}. Столица — ${city.name}`, cx + 0.5, cy + 0.5);
-      } else {
-        this.emit(civ, 'city', `Основан город ${city.name} (${civ.name})`, cx + 0.5, cy + 0.5);
-      }
-    }
-    return city;
-  }
-
-  spawnVillager(civ: Civ, city: City): boolean {
-    const w = this.w;
-    const S = w.size;
-    for (let k = 0; k < 10; k++) {
-      const a = Math.random() * Math.PI * 2;
-      const r = 0.4 + Math.random() * 1.6;
-      const px = city.cx + 0.5 + Math.cos(a) * r;
-      const py = city.cy + 0.5 + Math.sin(a) * r;
-      const ix = clamp(Math.floor(px), 0, S - 1);
-      const iy = clamp(Math.floor(py), 0, S - 1);
-      if (!this.game.terrain.setPassableCheck(iy * S + ix)) continue;
-      const e = this.game.entities.spawnEntity(civ.race, px, py, 'villager', {
-        civId: civ.id, cityId: city.id, role: 'villager',
-      });
-      if (e) {
-        city.pop++;
-        civ.pop++;
-        return true;
-      }
-      return false;
-    }
-    return false;
-  }
-
-  // ---------------- territory ----------------
-  private nearOtherCity(civId: number, x: number, y: number, others: { cx: number; cy: number; lim: number }[]): boolean {
+    if (w.isWater(i)) return false;
+    if (w.lava[i] > 0.3) return false;
+    const own = w.cityOwner[i];
+    if (own !== 0) return own === city.id + 1;
+    const ow = w.owner[i];
+    if (ow !== 0 && ow !== city.civId + 1) return false;
+    const x = i % w.size;
+    const y = (i / w.size) | 0;
+    if (Math.hypot(x - city.cx, y - city.cy) > this.claimTarget(city)) return false;
     for (let k = 0; k < others.length; k++) {
       const o = others[k];
-      if (Math.hypot(o.cx + 0.5 - (x + 0.5), o.cy + 0.5 - (y + 0.5)) < o.lim) return true;
+      if (Math.hypot(x - o.cx, y - o.cy) < o.lim) return false;
     }
-    return false;
+    return true;
   }
 
-  private claimPulse(city: City): number {
+  private setCityCell(city: City, cur: number): void {
+    const w = this.w;
+    w.cityOwner[cur] = city.id + 1;
+    if (w.owner[cur] === 0) w.owner[cur] = city.civId + 1;
+    recomputeColor(w, cur);
+    w.markDirtyCell(cur);
+  }
+
+  /** gradual territory growth: grabs a few adjacent suitable cells per pulse */
+  private claimPulse(city: City, maxClaim = 3): number {
     const w = this.w;
     const S = w.size;
-    const tag = city.civId + 1;
+    const ownTag = city.id + 1;
     const rad = this.claimTarget(city);
-    const sx = city.cx;
-    const sy = city.cy;
-    const others: { cx: number; cy: number; lim: number }[] = [];
-    for (const c of this.cities) {
-      if (c.civId === city.civId) continue;
-      const d = Math.hypot(c.cx - sx, c.cy - sy);
-      if (d < rad + 16) others.push({ cx: c.cx, cy: c.cy, lim: Math.min(rad, this.claimTarget(c) * 0.8) });
-    }
+    const others = this.othersFor(city);
     const q = this.bfsBuf;
     const vis = this.visitBuf;
     this.visitVal++;
     const vv = this.visitVal;
     let qh = 0;
     let qt = 0;
-    const start = sy * S + sx;
+    const start = city.cy * S + city.cx;
     q[qt++] = start;
     vis[start] = vv;
     let claimed = 0;
-    while (qh < qt && claimed < 14) {
+    while (qh < qt && claimed < maxClaim) {
       const cur = q[qh++];
       const cx = cur % S;
       const cy = (cur / S) | 0;
-      const d = Math.hypot(cx - sx, cy - sy);
-      if (d > rad) continue;
-      const elev = w.elev[cur];
-      const landOk = elev >= SEA_LEVEL || elev >= SEA_LEVEL - 0.045;
-      if (!landOk) continue;
-      const own = w.owner[cur];
-      if (own === 0 && d >= 0.5 && !this.nearOtherCity(city.civId, cx, cy, others)) {
-        w.owner[cur] = tag;
-        recomputeColor(w, cur);
-        w.markDirtyCell(cur);
+      if (Math.hypot(cx - city.cx, cy - city.cy) > rad + 0.5) continue;
+      if (w.isWater(cur)) continue;
+      const co = w.cityOwner[cur];
+      if (co === ownTag) {
+        // already ours, expand further
+      } else if (co === 0 && this.canClaim(city, cur, others)) {
+        this.setCityCell(city, cur);
         claimed++;
-      } else if (own !== 0 && own !== tag && d > rad - 2) {
+      } else {
         continue;
       }
-      if (cx > 0 && vis[cur - 1] !== vv) { vis[cur - 1] = vv; if (Math.hypot(cx - 1 - sx, cy - sy) <= rad) q[qt++] = cur - 1; }
-      if (cx < S - 1 && vis[cur + 1] !== vv) { vis[cur + 1] = vv; if (Math.hypot(cx + 1 - sx, cy - sy) <= rad) q[qt++] = cur + 1; }
-      if (cy > 0 && vis[cur - S] !== vv) { vis[cur - S] = vv; if (Math.hypot(cx - sx, cy - 1 - sy) <= rad) q[qt++] = cur - S; }
-      if (cy < S - 1 && vis[cur + S] !== vv) { vis[cur + S] = vv; if (Math.hypot(cx - sx, cy + 1 - sy) <= rad) q[qt++] = cur + S; }
+      if (cx > 0 && vis[cur - 1] !== vv) { vis[cur - 1] = vv; q[qt++] = cur - 1; }
+      if (cx < S - 1 && vis[cur + 1] !== vv) { vis[cur + 1] = vv; q[qt++] = cur + 1; }
+      if (cy > 0 && vis[cur - S] !== vv) { vis[cur - S] = vv; q[qt++] = cur - S; }
+      if (cy < S - 1 && vis[cur + S] !== vv) { vis[cur + S] = vv; q[qt++] = cur + S; }
     }
+    if (claimed > 0) w.territoryVersion++;
     return claimed;
   }
 
-  private repaintTerritory(civId: number, sx: number, sy: number, rad: number, fromOwnerTag?: number): void {
+  /** repaint state-level owner tag of all cells belonging to this settlement */
+  private recolorCityCells(city: City, newCivId: number): void {
     const w = this.w;
-    const S = w.size;
-    const tag = civId + 1;
-    const r = Math.ceil(rad);
-    for (let dy = -r; dy <= r; dy++) {
-      const y = sy + dy;
-      if (y < 0 || y >= S) continue;
-      for (let dx = -r; dx <= r; dx++) {
-        const x = sx + dx;
-        if (x < 0 || x >= S) continue;
-        if (dx * dx + dy * dy > rad * rad) continue;
-        const i = y * S + x;
-        const own = w.owner[i];
-        if (own === tag) continue;
-        if (fromOwnerTag !== undefined ? own === fromOwnerTag : own === 0) {
-          w.owner[i] = tag;
-          recomputeColor(w, i);
-          w.markDirtyCell(i);
-        }
+    const tag = city.id + 1;
+    let any = false;
+    for (let i = 0; i < TILES; i++) {
+      if (w.cityOwner[i] !== tag) continue;
+      if (w.owner[i] !== newCivId + 1) {
+        w.owner[i] = newCivId + 1;
+        recomputeColor(w, i);
+        w.markDirtyCell(i);
+        any = true;
       }
     }
+    if (any) w.territoryVersion++;
+  }
+
+  private clearCityCells(city: City): void {
+    const w = this.w;
+    const tag = city.id + 1;
+    let any = false;
+    for (let i = 0; i < TILES; i++) {
+      if (w.cityOwner[i] !== tag) continue;
+      w.cityOwner[i] = 0;
+      if (w.owner[i] !== 0) { w.owner[i] = 0; recomputeColor(w, i); w.markDirtyCell(i); }
+      any = true;
+    }
+    delete w.cityColors[city.id];
+    if (any) w.territoryVersion++;
+  }
+
+  /** claim a single cell for a settlement (mine placement) */
+  private claimCellFor(city: City, cell: number): void {
+    const w = this.w;
+    if (w.cityOwner[cell] === city.id + 1) return;
+    if (w.cityOwner[cell] !== 0) return;
+    w.cityOwner[cell] = city.id + 1;
+    if (w.owner[cell] === 0) w.owner[cell] = city.civId + 1;
+    recomputeColor(w, cell);
+    w.markDirtyCell(cell);
+    w.territoryVersion++;
   }
 
   recountCity(city: City): void {
     const w = this.w;
     const S = w.size;
-    const tag = city.civId + 1;
-    const R = Math.ceil(this.claimTarget(city));
+    this.ensureOre();
+    const ownTag = city.id + 1;
+    const R = Math.ceil(this.claimTarget(city)) + 1;
     const st = emptyStats();
+    const builtCells = new Set<number>();
+    let built = 0;
+    for (const b of city.buildings) {
+      if (!b.built) continue;
+      built++;
+      builtCells.add(this.cellOfBuilding(city, b));
+      if (b.type === 'house') st.houses++;
+      else if (b.type === 'farm') st.farms++;
+      else if (b.type === 'barracks') st.barracks++;
+      else if (b.type === 'temple') st.temples++;
+      else if (b.type === 'warehouse') st.warehouses++;
+      else if (b.type === 'mine') { if (!b.depleted) st.mines++; }
+      else if (b.type === 'sawmill') st.sawmills++;
+      else if (b.type === 'workshop') st.workshops++;
+      else if (b.type === 'forge') st.forges++;
+      else if (b.type === 'market') st.markets++;
+      else if (b.type === 'road') st.roads++;
+      else if (b.type === 'tower') st.towers++;
+      else if (b.type === 'dock') st.docks++;
+    }
+    city.builtCount = built;
+
+    let cells = 0;
+    let occ = 0;
+    const others = this.othersFor(city);
+    const frontier = { n: 0, e: 0, s: 0, w: 0 };
     for (let dy = -R; dy <= R; dy++) {
       const y = city.cy + dy;
       if (y < 0 || y >= S) continue;
       for (let dx = -R; dx <= R; dx++) {
         const x = city.cx + dx;
         if (x < 0 || x >= S) continue;
-        const d2 = dx * dx + dy * dy;
-        if (d2 > R * R) continue;
+        if (dx * dx + dy * dy > R * R) continue;
         const i = y * S + x;
-        if (d2 > 0.25 && w.owner[i] === tag) st.cells++;
+        if (w.cityOwner[i] !== ownTag) continue;
+        cells++;
+        if (builtCells.has(i)) occ++;
         switch (w.biome[i] as Biome) {
           case Biome.Grass: st.grass++; break;
           case Biome.Forest: st.forest++; break;
@@ -473,20 +536,297 @@ export class CivSystem {
           case Biome.Jungle: st.jungle++; break;
           default: break;
         }
+        if (woodTreesAt(w, i) > 0) st.trees++;
+        if (w.ore[i] > 0.24) {
+          st.ore++;
+          const k = this.oreKindAt(i);
+          if (k === 'iron') st.ironOre++;
+          else if (k === 'gold') st.goldOre++;
+        }
+        // frontier: unowned land next to our cells
+        const r2 = Math.ceil(this.claimTarget(city));
+        const pdx = dx * dx + dy * dy;
+        if (pdx <= r2 * r2) {
+          const nb = [i - 1, i + 1, i - S, i + S];
+          for (let k = 0; k < 4; k++) {
+            const nx = x + (k === 0 ? -1 : k === 1 ? 1 : 0);
+            const ny = y + (k === 2 ? -1 : k === 3 ? 1 : 0);
+            if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+            if (this.canClaim(city, nb[k], others)) {
+              if (Math.abs(dx) > Math.abs(dy)) { if (dx > 0) frontier.e++; else frontier.w++; }
+              else { if (dy > 0) frontier.s++; else frontier.n++; }
+            }
+          }
+        }
       }
     }
-    for (const b of city.buildings) {
-      if (!b.built) continue;
-      if (b.type === 'house') st.houses++;
-      else if (b.type === 'farm') st.farms++;
-      else if (b.type === 'barracks') st.barracks++;
-      else if (b.type === 'temple') st.temples++;
-    }
+    st.cells = cells;
     city.stats = st;
     city.statsTick = w.tick;
-    const towers = city.buildings.filter((b) => b.built && b.type === 'tower').length;
-    city.defense = towers * 6 + st.barracks * 4;
+    city.defense = st.towers * 6 + st.barracks * 4;
+    city.territoryCells = cells;
+    city.occupiedCells = occ;
+    let free = 0;
+    for (let dy = -R; dy <= R; dy++) {
+      const y = city.cy + dy;
+      if (y < 0 || y >= S) continue;
+      for (let dx = -R; dx <= R; dx++) {
+        const x = city.cx + dx;
+        if (x < 0 || x >= S) continue;
+        const i = y * S + x;
+        if (this.canClaim(city, i, others)) free++;
+      }
+    }
+    city.freeCells = free;
+    city.frontier = frontier;
+
+    // population breakdown
+    let pop = 0;
+    let adults = 0;
+    let children = 0;
+    let warriors = 0;
+    const ents = this.game.entities.entities;
+    for (let k = 0; k < ents.length; k++) {
+      const e = ents[k];
+      if (!e.alive || e.cityId !== city.id) continue;
+      if (e.kind === 'animal') continue;
+      if (e.kind !== 'villager' && e.kind !== 'soldier' && e.kind !== 'settler') continue;
+      pop++;
+      if (e.kind === 'soldier') { warriors++; adults++; }
+      else if (e.age < CHILD_AGE) children++;
+      else adults++;
+    }
+    city.pop = pop;
+    city.adults = adults;
+    city.children = children;
+    city.warriors = warriors;
+    city.workers = Math.max(0, adults - warriors);
     city.radius = this.claimTarget(city);
+  }
+
+  // ---------------- city creation & founding ----------------
+  private uniqueCityName(civ: Civ): string {
+    const used = new Set(this.cities.map((c) => c.name));
+    for (let k = 0; k < 14; k++) {
+      const n = randCityName(this.rng, civ.race);
+      if (!used.has(n)) return n;
+    }
+    return randCityName(this.rng, civ.race);
+  }
+
+  private newCityShell(civ: Civ, cx: number, cy: number, capital: boolean): City {
+    const w = this.w;
+    const id = this.nextCityId++;
+    const isCap = capital || civ.capital < 0;
+    const color = isCap ? civ.color : shadeColor(civ.color, id % 2 === 0 ? 0.16 : -0.1);
+    const city: City = {
+      id,
+      civId: civ.id,
+      name: '',
+      cx,
+      cy,
+      radius: 3.2,
+      level: 0,
+      pop: 0,
+      food: 8,
+      foodCap: 50,
+      foodRate: 0,
+      eatRate: 0,
+      growthAcc: 0,
+      happiness: 60,
+      buildings: [],
+      builtCount: 0,
+      capital: false,
+      foundedTick: w.tick,
+      hp: 100,
+      maxHp: 100,
+      defense: 0,
+      expandAcc: 0,
+      buildTimer: 0,
+      starving: 0,
+      underSiege: 0,
+      lastSiegeTick: -999,
+      stats: emptyStats(),
+      statsTick: -999,
+      nextSettle: w.tick + 600,
+      unhappyTicks: 0,
+      official: false,
+      color,
+      res: { ...emptyRes(), food: 8 },
+      stockCap: 60,
+      adults: 0,
+      children: 0,
+      workers: 0,
+      warriors: 0,
+      territoryCells: 0,
+      occupiedCells: 0,
+      freeCells: 0,
+      frontier: { n: 0, e: 0, s: 0, w: 0 },
+      log: [],
+    };
+    const thSpec = specFor('townhall');
+    city.buildings.push({
+      type: 'townhall', ox: 0, oz: 0, rot: -(this.rng() - 0.5) * 0.2, progress: 0, built: false, seed: this.rng(),
+      needs: { ...thSpec.needs }, got: { wood: 0, stone: 0 },
+    });
+    this.cities.push(city);
+    this.cityById.set(id, city);
+    civ.cities.push(id);
+    if (isCap) {
+      if (civ.capital >= 0) {
+        const old = this.cityById.get(civ.capital);
+        if (old) old.capital = false;
+      }
+      civ.capital = id;
+      city.capital = true;
+    }
+    this.w.cityColors[id] = hexToLinear(color);
+    return city;
+  }
+
+  /** create a provisional founding camp: the townhall is only a construction site */
+  createFoundingCity(civ: Civ, cx: number, cy: number, opts?: { capital?: boolean; silent?: boolean }): City | null {
+    const w = this.w;
+    const S = w.size;
+    cx = clamp(Math.floor(cx), 1, S - 2);
+    cy = clamp(Math.floor(cy), 1, S - 2);
+    let ci = cy * S + cx;
+    if (!this.game.terrain.setPassableCheck(ci)) {
+      const alt = this.game.entities.findNearestPassable(cx + 0.5, cy + 0.5, 4);
+      if (alt < 0) return null;
+      ci = alt;
+      cx = alt % S;
+      cy = (alt / S) | 0;
+    }
+    const city = this.newCityShell(civ, cx, cy, !!opts?.capital);
+    for (let k = 0; k < 6; k++) this.claimPulse(city, 4);
+    this.recountCity(city);
+    city.radius = this.claimTarget(city);
+    // founders can only require what their land can actually provide
+    const th = city.buildings[0];
+    th.needs = this.resolveNeeds(city, th.needs || {});
+    th.got = {};
+    logCity(city, w, 'Основана стоянка. Начато строительство ратуши.');
+    return city;
+  }
+
+  foundCity(civ: Civ, cx: number, cy: number, opts?: { capital?: boolean; pop?: number; noSpawn?: boolean; silent?: boolean }): City | null {
+    const city = this.createFoundingCity(civ, cx, cy, { capital: opts?.capital, silent: true });
+    if (!city) return null;
+    if (!opts?.noSpawn) {
+      const n = opts?.pop ?? 6;
+      for (let k = 0; k < n; k++) this.spawnVillager(civ, city);
+      this.recountCity(city);
+    }
+    if (!opts?.silent) {
+      this.emit(civ, 'city', `Странники (${RACES[civ.race].name.toLowerCase()}) разбили лагерь основателей`, city.cx + 0.5, city.cy + 0.5);
+    }
+    return city;
+  }
+
+  private completeTownhall(city: City, civ: Civ): void {
+    const w = this.w;
+    city.official = true;
+    city.level = 1;
+    city.maxHp = 160;
+    city.hp = city.maxHp;
+    city.name = this.uniqueCityName(civ);
+    city.happiness = Math.max(city.happiness, 66);
+    logCity(city, w, `Ратуша достроена. Поселение получило имя ${city.name} и официальный статус.`);
+    city.radius = this.claimTarget(city);
+    for (let k = 0; k < 8; k++) this.claimPulse(city, 4);
+    this.recountCity(city);
+    const x = city.cx + 0.5;
+    const y = city.cy + 0.5;
+    if (city.capital) {
+      this.emit(civ, 'founded', `Основано государство ${civ.name}. Столица — ${city.name}`, x, y);
+    } else {
+      this.emit(civ, 'city', `Основан город ${city.name} (${civ.name})`, x, y);
+    }
+    this.game.fx?.ringAt(x, y, 6, parseInt(civ.color.slice(1), 16), 1.0);
+    this.game.fx?.burstAt(x, y, 'spark', 1.0);
+  }
+
+  spawnVillager(civ: Civ, city: City, opts?: { child?: boolean }): boolean {
+    const w = this.w;
+    const S = w.size;
+    const def = SPECIES[civ.race];
+    for (let k = 0; k < 10; k++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = 0.4 + Math.random() * 1.6;
+      const px = city.cx + 0.5 + Math.cos(a) * r;
+      const py = city.cy + 0.5 + Math.sin(a) * r;
+      const ix = clamp(Math.floor(px), 0, S - 1);
+      const iy = clamp(Math.floor(py), 0, S - 1);
+      if (!this.game.terrain.setPassableCheck(iy * S + ix)) continue;
+      const child = !!opts?.child;
+      const e = this.game.entities.spawnEntity(civ.race, px, py, 'villager', {
+        civId: civ.id, cityId: city.id, role: 'villager',
+        name: randPersonName(this.rng, civ.race),
+        age: child ? 0 : (20 + Math.random() * 20) * 24,
+        scale: child ? def.scale * 0.68 : def.scale,
+      });
+      if (e) {
+        city.pop++;
+        civ.pop++;
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  // ---------------- resources ----------------
+  /** store resources in the settlement stockpile; returns amount actually stored */
+  addCityRes(city: City, kind: keyof ResourceStock, amount: number): number {
+    const cap = kind === 'food' ? city.foodCap : kind === 'gold' ? city.stockCap * 2 : city.stockCap;
+    const room = Math.max(0, cap - city.res[kind]);
+    const add = Math.min(room, amount);
+    if (add <= 0) return 0;
+    city.res[kind] += add;
+    if (kind === 'food') city.food = city.res.food;
+    if (kind === 'gold') {
+      const civ = this.civById.get(city.civId);
+      if (civ) civ.gold += add;
+    }
+    return add;
+  }
+
+  /** drop materials the settlement has no way of getting */
+  private resolveNeeds(city: City, base: Partial<ResourceStock>): Partial<ResourceStock> {
+    const ob = obtainableRes(city);
+    const out: Partial<ResourceStock> = {};
+    const wood = base.wood || 0;
+    const stone = base.stone || 0;
+    const iron = base.iron || 0;
+    const gold = base.gold || 0;
+    if (wood > 0 && ob.wood) out.wood = wood;
+    if (stone > 0) {
+      if (ob.stone) out.stone = stone;
+      else if (ob.wood) out.wood = (out.wood || 0) + Math.ceil(stone * 1.2);
+    }
+    if (iron > 0 && ob.iron) out.iron = iron;
+    else if (iron > 0) {
+      if (ob.wood) out.wood = (out.wood || 0) + iron * 2;
+      if (ob.stone) out.stone = (out.stone || 0) + iron * 2;
+    }
+    if (gold > 0 && ob.gold) out.gold = gold;
+    else if (gold > 0) {
+      if (ob.wood) out.wood = (out.wood || 0) + Math.ceil(gold / 2);
+      if (ob.stone) out.stone = (out.stone || 0) + Math.ceil(gold / 2);
+    }
+    return out;
+  }
+
+  materialsReady(b: Building): boolean {
+    const needs = b.needs;
+    if (!needs) return true;
+    const got = b.got || {};
+    const keys: (keyof ResourceStock)[] = ['wood', 'stone', 'iron', 'gold'];
+    for (const k of keys) {
+      if ((got[k] || 0) < (needs[k] || 0) - 0.01) return false;
+    }
+    return true;
   }
 
   // ---------------- buildings ----------------
@@ -500,36 +840,193 @@ export class CivSystem {
     return false;
   }
 
+  private placeBuildingSpot(city: City, minR: number, maxR: number): { ox: number; oz: number } {
+    const w = this.w;
+    const rad = this.claimTarget(city) - 0.4;
+    const hi = Math.min(maxR, Math.max(minR + 0.1, rad));
+    for (let k = 0; k < 36; k++) {
+      const a = this.rng() * Math.PI * 2;
+      const r = minR + this.rng() * Math.max(0.1, hi - minR);
+      const ox = Math.cos(a) * r;
+      const oz = Math.sin(a) * r;
+      const tx = Math.floor(city.cx + 0.5 + ox);
+      const ty = Math.floor(city.cy + 0.5 + oz);
+      if (!w.inBounds(tx, ty)) continue;
+      const i = ty * w.size + tx;
+      if (!this.game.terrain.setPassableCheck(i)) continue;
+      if (w.lava[i] > 0.05 || w.fire[i] > 0.2) continue;
+      const co = w.cityOwner[i];
+      if (co !== 0 && co !== city.id + 1) continue;
+      if (w.owner[i] !== 0 && w.owner[i] !== city.civId + 1) continue;
+      if (w.ore[i] > 0.5) continue;
+      let clash = false;
+      for (const b of city.buildings) {
+        if (Math.hypot(b.ox - ox, b.oz - oz) < 0.82) { clash = true; break; }
+      }
+      if (clash) continue;
+      if (co === 0) this.claimCellFor(city, i);
+      return { ox, oz };
+    }
+    // fallback: spiral outward
+    for (let r = 1.2; r < 8; r += 0.6) {
+      for (let k = 0; k < 8; k++) {
+        const a = this.rng() * Math.PI * 2;
+        const ox = Math.cos(a) * r;
+        const oz = Math.sin(a) * r;
+        let clash = false;
+        for (const b of city.buildings) if (Math.hypot(b.ox - ox, b.oz - oz) < 0.68) clash = true;
+        if (!clash) return { ox, oz };
+      }
+    }
+    return { ox: minR, oz: 0 };
+  }
+
+  /** find an ore-rich cell for a new mine */
+  private findMineSite(city: City): { ox: number; oz: number; ore: OreKind; reserve: number; cell: number } | null {
+    const w = this.w;
+    const S = w.size;
+    this.ensureOre();
+    const dwarf = (this.civById.get(city.civId)?.race) === 'dwarf';
+    const minOre = dwarf ? 0.18 : 0.24;
+    const R = Math.min(18, Math.ceil(this.claimTarget(city)) + 3);
+    const used = new Set<number>();
+    for (const b of city.buildings) {
+      if (b.type === 'mine') used.add(this.cellOfBuilding(city, b));
+    }
+    const others = this.othersFor(city);
+    let best: { ox: number; oz: number; ore: OreKind; reserve: number; cell: number; s: number } | null = null;
+    for (let dy = -R; dy <= R; dy++) {
+      const y = city.cy + dy;
+      if (y < 1 || y >= S - 1) continue;
+      for (let dx = -R; dx <= R; dx++) {
+        const x = city.cx + dx;
+        if (x < 1 || x >= S - 1) continue;
+        if (dx * dx + dy * dy > R * R) continue;
+        const i = y * S + x;
+        if (used.has(i)) continue;
+        if (w.ore[i] < minOre) continue;
+        if (!this.game.terrain.setPassableCheck(i)) continue;
+        if (w.lava[i] > 0.05 || w.fire[i] > 0.2) continue;
+        const co = w.cityOwner[i];
+        if (co !== 0 && co !== city.id + 1) continue;
+        const ow = w.owner[i];
+        if (ow !== 0 && ow !== city.civId + 1) continue;
+        let nearOther = false;
+        for (const o of others) if (Math.hypot(x - o.cx, y - o.cy) < 4.5) { nearOther = true; break; }
+        if (nearOther) continue;
+        let clash = false;
+        for (const b of city.buildings) {
+          if (Math.hypot((city.cx + 0.5 + b.ox) - (x + 0.5), (city.cy + 0.5 + b.oz) - (y + 0.5)) < 1.0) { clash = true; break; }
+        }
+        if (clash) continue;
+        if (Math.hypot(dx, dy) < 1.1) continue;
+        const kind = this.oreKindAt(i);
+        const sc = w.ore[i] + this.rng() * 0.22 + (dwarf ? 0.08 : 0) - Math.hypot(dx, dy) * 0.012;
+        if (!best || sc > best.s) {
+          const tr = RACE_TRAITS[this.civById.get(city.civId)?.race || 'human'];
+          const reserve = Math.floor((70 + w.ore[i] * 240) * tr.mineReserve);
+          best = { ox: x - city.cx, oz: y - city.cy, ore: kind, reserve, cell: i, s: sc };
+        }
+      }
+    }
+    if (!best) return null;
+    return { ox: best.ox, oz: best.oz, ore: best.ore, reserve: best.reserve, cell: best.cell };
+  }
+
   private ensureCityBuildings(city: City, civ: Civ): void {
-    const st = city.stats;
-    let pending = 0;
+    if (!city.official) return;
+    let pending = false;
     const count: Record<string, number> = {};
     for (const b of city.buildings) {
+      if (!b.built) { pending = true; break; }
+      if (b.type === 'mine' && b.depleted) continue;
       count[b.type] = (count[b.type] || 0) + 1;
-      if (!b.built) pending++;
     }
-    if (pending > 0) return;
-    const targets: [BuildingType, number][] = [
-      ['house', Math.min(20, 1 + Math.floor(city.pop / 4.5) + (city.level - 1))],
-      ['farm', Math.min(6, 1 + Math.floor(city.pop / 10) + (city.level - 1))],
-      ['barracks', city.level >= 2 || this.civAtWar(civ) ? Math.min(2, city.level - 1) : 0],
-      ['tower', city.level >= 2 ? Math.min(3, city.level - 1) : 0],
-      ['temple', city.level >= 2 ? 1 : 0],
-      ['mine', st.mountain > 4 || (civ.race === 'dwarf' && city.level >= 1) ? 1 : 0],
-      ['dock', st.water > 6 ? 1 : 0],
-    ];
-    for (const [type, target] of targets) {
-      if ((count[type] || 0) >= target) continue;
-      const cost = BUILD_COST[type];
-      if (civ.wood < cost.wood || civ.stone < cost.stone || civ.gold < cost.gold) continue;
-      civ.wood -= cost.wood;
-      civ.stone -= cost.stone;
-      civ.gold -= cost.gold;
-      const maxR = 2.0 + city.level * 0.8;
-      const minR = type === 'farm' || type === 'dock' ? 1.6 : 1.15;
-      const spot = this.placeBuildingSpot(city, minR, maxR);
-      city.buildings.push({ type, ox: spot.ox, oz: spot.oz, rot: -(this.rng() - 0.5) * 0.45, progress: 0, built: false, seed: this.rng() });
-      return;
+    if (pending) return;
+    const st = city.stats;
+    const lvl = city.level;
+    const pop = city.pop;
+    const ob = obtainableRes(city);
+    const cap = houseCapacity(city);
+    const queen: { type: BuildingType; target: number; minR: number; maxR: number }[] = [];
+    const pushQ = (type: BuildingType, target: number, minR = 1.15, maxR = 2.0 + lvl * 0.55): void => {
+      if ((count[type] || 0) < target) queen.push({ type, target, minR, maxR });
+    };
+    // housing (only if housing is tight)
+    if (cap - pop <= 1 || (count.house || 0) < Math.floor(pop / 2.6)) pushQ('house', 999, 1.05, 1.9 + lvl * 0.4);
+    // food
+    pushQ('farm', Math.min(9, 1 + Math.floor(pop / 7) + (lvl >= 2 ? 1 : 0)), 1.6);
+    // storage
+    pushQ('warehouse', lvl >= 2 ? Math.min(3, lvl - 1) : pop >= 8 ? 1 : 0, 1.4);
+    // wood production
+    if (st.trees > 3) pushQ('sawmill', lvl >= 4 ? 2 : lvl >= 2 ? 1 : 0, 1.4);
+    // mines
+    if (st.ore > 0 || ob.stone) {
+      const mineTarget = lvl >= 4 ? 3 : lvl >= 3 ? 2 : 1;
+      if ((count.mine || 0) < mineTarget && this.findMineSite(city) !== null) {
+        queen.push({ type: 'mine', target: mineTarget, minR: 0, maxR: 0 });
+      }
+    }
+    // crafts
+    pushQ('workshop', lvl >= 4 ? 2 : lvl >= 3 ? 1 : 0, 1.3);
+    pushQ('forge', lvl >= 4 ? 1 : 0, 1.3);
+    pushQ('market', lvl >= 5 ? 2 : lvl >= 3 ? 1 : 0, 1.5);
+    // military & culture
+    pushQ('barracks', lvl >= 5 ? 2 : lvl >= 2 || this.civAtWar(civ) ? 1 : 0, 1.6);
+    pushQ('tower', lvl >= 3 ? Math.min(3, lvl - 2) : 0, 1.5);
+    pushQ('temple', lvl >= 5 ? 2 : lvl >= 3 ? 1 : 0, 1.5);
+    pushQ('dock', st.water > 6 && lvl >= 2 ? 1 : 0, 1.7);
+    // roads
+    pushQ('road', lvl >= 3 ? Math.min(12, 2 + lvl * 2) : 0, 0.85, 1.9);
+
+    const item = queen[0];
+    if (!item) return;
+    const type = item.type;
+    let variant: number | undefined;
+    if (type === 'house') {
+      variant = houseVariantFor(lvl, civ.race);
+      if (!ob.stone) variant = Math.min(variant, 1);
+    }
+    const sp = specFor(type, variant || 0);
+    let needs: Partial<ResourceStock> = { ...sp.needs };
+    // race adjustments
+    if (civ.race === 'elf') {
+      if (type === 'house') needs = { ...needs, wood: Math.max(1, (needs.wood || 1) - 1) };
+      if (type === 'farm') needs = { ...needs, wood: Math.max(1, (needs.wood || 1) - 1) };
+    } else if (civ.race === 'dwarf') {
+      if (type === 'house') needs = { ...needs, wood: Math.max(1, (needs.wood || 1) - 1), stone: (needs.stone || 0) + (variant && variant >= 2 ? 1 : 0) };
+      if (type === 'mine') needs = { ...needs, stone: Math.max(2, (needs.stone || 2) - 2) };
+    } else if (civ.race === 'orc') {
+      if (type === 'barracks') needs = { ...needs, wood: Math.max(2, (needs.wood || 2) - 2) };
+    }
+    needs = this.resolveNeeds(city, needs);
+
+    let ox = 0;
+    let oz = 0;
+    let ore: OreKind | undefined;
+    let reserve: number | undefined;
+    let maxReserve: number | undefined;
+    if (type === 'mine') {
+      const site = this.findMineSite(city);
+      if (!site) return;
+      ox = site.ox;
+      oz = site.oz;
+      ore = site.ore;
+      reserve = site.reserve;
+      maxReserve = site.reserve;
+      this.claimCellFor(city, site.cell);
+    } else {
+      const spot = this.placeBuildingSpot(city, item.minR, item.maxR);
+      ox = spot.ox;
+      oz = spot.oz;
+    }
+    const b: Building = {
+      type, ox, oz, rot: -(this.rng() - 0.5) * 0.45, progress: 0, built: false, seed: this.rng(),
+      variant, needs, got: {}, ore, reserve, maxReserve,
+    };
+    city.buildings.push(b);
+    if (type !== 'road') {
+      logCity(city, this.w, `Начато строительство: ${BUILDING_NAMES[type]}${type === 'house' && variant !== undefined ? ` (${HOUSE_VARIANT_NAMES[variant].toLowerCase()})` : ''}`);
     }
   }
 
@@ -539,26 +1036,51 @@ export class CivSystem {
     const civ = this.civById.get(city.civId);
     if (!civ || !civ.alive) return;
     const dt = 0.5;
+    const tr = RACE_TRAITS[civ.race];
 
     if (tick - city.statsTick >= 10) this.recountCity(city);
+    if (city.pop <= 0) {
+      city.deadTicks = (city.deadTicks || 0) + 1;
+      if (city.deadTicks >= 60) { this.abandonCity(city); return; }
+    } else if (city.deadTicks) {
+      city.deadTicks = 0;
+    }
     const st = city.stats;
-    if (city.foodCap !== 40 + city.level * 30 + st.farms * 10) city.foodCap = 40 + city.level * 30 + st.farms * 10;
+    city.official = city.official || city.buildings.some((b) => b.type === 'townhall' && b.built);
+    city.foodCap = 40 + (city.official ? city.level * 30 : 0) + st.farms * 10 + st.warehouses * 20;
+    city.stockCap = 60 + (city.official ? city.level * 50 : 0) + st.warehouses * 90;
+    const cap = city.stockCap;
+    city.res.wood = Math.min(city.res.wood, cap);
+    city.res.stone = Math.min(city.res.stone, cap);
+    city.res.iron = Math.min(city.res.iron, cap);
+    city.res.coal = Math.min(city.res.coal, cap);
+    city.res.gold = Math.min(city.res.gold, cap * 2);
 
     // food
     const techMult = 1 + civ.tech * 0.03;
-    const prod = (st.farms * 2.0 + st.grass * 0.16 + st.forest * 0.07 + st.jungle * 0.14 + st.swamp * 0.06 +
-      st.water * 0.09 + st.savanna * 0.08 + st.mountain * 0.03 + st.desert * 0.01 + st.snow * 0.01 + 0.6 + city.level * 0.5) * techMult;
+    let prod: number;
+    if (city.official) {
+      prod = (st.farms * 2.0 * tr.foodYield + st.grass * 0.14 + st.forest * 0.05 + st.jungle * 0.1 + st.swamp * 0.05 +
+        st.water * 0.07 + st.savanna * 0.07 + st.mountain * 0.02 + st.desert * 0.01 + st.snow * 0.01 + 0.5 + city.level * 0.45 +
+        (st.docks > 0 ? 0.6 : 0)) * techMult;
+    } else {
+      prod = st.grass * 0.08 + st.forest * 0.03 + st.jungle * 0.06 + 0.2;
+    }
     const eat = city.pop * 0.24;
     city.foodRate = prod;
     city.eatRate = eat;
-    city.food = clamp(city.food + (prod - eat) * dt, 0, city.foodCap);
     let starving = 0;
-    if (prod < eat) starving = 1;
-    if (city.food <= 0.3 && city.pop > 0) starving = 1;
-    city.starving = city.starving + (starving ? dt * 0.25 : -dt * 0.25);
-    city.starving = clamp(city.starving, 0, 1);
-    if (city.starving > 0.85 && city.pop > 0 && this.starveCooldown <= 0) {
-      // one villager dies of hunger
+    if (city.official) {
+      city.res.food = clamp(city.res.food + (prod - eat) * dt, 0, city.foodCap);
+      if (prod < eat) starving = 1;
+      if (city.res.food <= 0.3 && city.pop > 0) starving = 1;
+    } else {
+      city.res.food = clamp(city.res.food + (prod - eat * 0.6) * dt, 0, city.foodCap);
+      if (city.res.food <= 0.2) starving = 1;
+    }
+    city.food = city.res.food;
+    city.starving = clamp(city.starving + (starving ? dt * 0.25 : -dt * 0.25), 0, 1);
+    if (city.official && city.starving > 0.85 && city.pop > 0 && this.starveCooldown <= 0) {
       const ents = this.game.entities.entities;
       for (let k = 0; k < ents.length; k++) {
         const e = ents[k];
@@ -568,7 +1090,7 @@ export class CivSystem {
         }
       }
       this.starveCooldown = 60;
-      if (this.rng() < 0.25) this.emit(civ, 'starve', `В городе ${city.name} начался голод`, city.cx + 0.5, city.cy + 0.5);
+      if (this.rng() < 0.3) this.emit(civ, 'starve', `В поселении ${cityLabel(city)} начался голод`, city.cx + 0.5, city.cy + 0.5);
     }
 
     // happiness
@@ -580,53 +1102,85 @@ export class CivSystem {
       if (r.state === 'alliance') ally++;
       if (r.trade) trade++;
     }
-    const hTarget = clamp(62 + Math.min(18, civ.culture * 0.25) + city.level * 3 + Math.min(6, ally * 3) + Math.min(4, trade) - city.starving * 28 - atWar - city.underSiege * 20, 0, 100);
+    const lvl = city.official ? city.level : 0;
+    const hTarget = clamp(
+      60 + Math.min(18, civ.culture * 0.25) + lvl * 3 + Math.min(6, ally * 3) + Math.min(4, trade) + (city.official ? 0 : 6) +
+      Math.min(6, st.temples * 3) + Math.min(4, st.markets * 2) - city.starving * 28 - atWar - city.underSiege * 20, 0, 100);
     city.happiness += (hTarget - city.happiness) * Math.min(1, dt * 0.12);
 
     // growth
-    const capacity = 5 + st.houses * 5 + city.level * 4;
-    if (prod > eat && city.food > 2 && city.pop < capacity) {
-      city.growthAcc += (prod - eat) * dt * 0.22 * RACES[civ.race].growth * (0.6 + city.happiness / 160);
-      const need = 6 + city.pop * 0.85;
-      if (city.growthAcc >= need) {
-        if (this.spawnVillager(civ, city)) city.growthAcc = 0;
-        else city.growthAcc = need;
+    if (city.official) {
+      const capacity = houseCapacity(city);
+      if (prod > eat && city.res.food > 2 && city.pop < capacity && !city.starving) {
+        city.growthAcc += (prod - eat) * dt * 0.22 * RACES[civ.race].growth * (0.6 + city.happiness / 160);
+        const need = 6 + city.pop * 0.85;
+        if (city.growthAcc >= need) {
+          if (this.spawnVillager(civ, city, { child: true })) city.growthAcc = 0;
+          else city.growthAcc = need;
+        }
+      } else if (city.growthAcc > 0) {
+        city.growthAcc = Math.max(0, city.growthAcc - dt * 0.05);
       }
-    } else if (city.growthAcc > 0) {
-      city.growthAcc = Math.max(0, city.growthAcc - dt * 0.05);
     }
 
-    // level ups
-    const lvl = city.pop >= 46 ? 4 : city.pop >= 30 ? 3 : city.pop >= 15 ? 2 : 1;
-    if (lvl > city.level) {
-      city.level = lvl;
-      city.maxHp += 80;
-      city.hp = Math.min(city.maxHp, city.hp + 60);
-      this.emit(civ, 'city', `Город ${city.name} разросся (уровень ${lvl})`, city.cx + 0.5, city.cy + 0.5);
-      this.game.fx?.ringAt(city.cx + 0.5, city.cy + 0.5, 4 + lvl, parseInt(civ.color.slice(1), 16), 0.9);
+    // level progression: only by real conditions
+    if (city.official && city.level < 6) {
+      const reqs = levelRequirements(city, civ);
+      if (reqs.length > 0 && reqs.every((r) => r.ok)) {
+        city.level++;
+        city.maxHp += 60;
+        city.hp = Math.min(city.maxHp, city.hp + 60);
+        const nm = levelName(city.level);
+        logCity(city, w, `Поселение достигло нового уровня: ${nm}.`);
+        this.emit(civ, city.level === 6 ? 'capital' : 'city', `${city.name} — теперь ${nm} (уровень ${city.level})`, city.cx + 0.5, city.cy + 0.5);
+        this.game.fx?.ringAt(city.cx + 0.5, city.cy + 0.5, 4 + city.level, parseInt(civ.color.slice(1), 16), 0.9);
+        this.recountCity(city);
+      }
     }
 
-    // expansion
-    city.expandAcc++;
-    if (city.expandAcc >= 4) {
-      city.expandAcc = 0;
-      this.claimPulse(city);
+    // gradual territory expansion driven by density, housing and stocks
+    if (city.official) {
+      const capacity = houseCapacity(city);
+      const density = capacity > 0 ? city.pop / capacity : 0;
+      const hasStock = city.res.wood + city.res.stone >= 6;
+      const grow = 0.5 + density * 1.3 + city.level * 0.12 + (hasStock ? 0.25 : 0) - (city.freeCells < 6 ? 0.35 : 0) - city.starving * 1.5;
+      city.expandAcc += grow;
+      if (city.expandAcc >= 9) {
+        city.expandAcc = 0;
+        this.claimPulse(city, 2 + city.level);
+      }
+    } else {
+      city.expandAcc += 0.45;
+      if (city.expandAcc >= 6) {
+        city.expandAcc = 0;
+        this.claimPulse(city, 2);
+      }
     }
 
-    // buildings
+    // young trees take root around the settlement: forests recover from felling
+    this.regrowForest(city);
+
+    // construction
     this.ensureCityBuildings(city, civ);
     for (const b of city.buildings) {
       if (b.built) continue;
+      if (!this.materialsReady(b)) break;
+      const spec = specFor(b.type, b.variant || 0);
       const builders = this.builderCount.get(city.id) || 0;
-      b.progress += dt * (0.045 + builders * 0.04) * (1 + civ.tech * 0.02);
+      const speed = (0.22 + builders * 0.42) * tr.buildSpeed * (1 + civ.tech * 0.03 + st.workshops * 0.08);
+      b.progress = Math.min(1, b.progress + dt * speed / Math.max(0.5, spec.buildTime));
       if (b.progress >= 1) {
         b.progress = 1;
         b.built = true;
-        city.builtCount++;
         const bx = city.cx + 0.5 + b.ox;
         const by = city.cy + 0.5 + b.oz;
         this.game.fx?.burstAt(bx, by, 'smoke', 0.5);
         this.game.fx?.burstAt(bx, by, 'spark', 0.45);
+        if (b.type === 'townhall' && !city.official) {
+          this.completeTownhall(city, civ);
+        } else {
+          logCity(city, w, `Построено: ${BUILDING_NAMES[b.type]}${b.type === 'house' ? ` (${HOUSE_VARIANT_NAMES[b.variant || 0].toLowerCase()})` : ''}.`);
+        }
         this.recountCity(city);
       }
       break;
@@ -635,70 +1189,205 @@ export class CivSystem {
     if (city.underSiege > 0 && tick - city.lastSiegeTick > 80) city.underSiege = 0;
   }
 
+  /** forests regrow around settled land: dense stands spread outward, abandoned clearings slowly get new seeds */
+  private regrowForest(city: City): void {
+    const w = this.w;
+    const S = w.size;
+    const R = Math.min(16, 6 + city.radius);
+    const R2 = R * R;
+    let bCells: number[] | null = null;
+    const eligible = (x: number, y: number): number => {
+      if (x < 1 || y < 1 || x >= S - 1 || y >= S - 1) return -1;
+      const i = y * S + x;
+      const b = w.biome[i] as Biome;
+      if (b !== Biome.Forest && b !== Biome.Grass && b !== Biome.Jungle && b !== Biome.Savanna &&
+        b !== Biome.Swamp && b !== Biome.Tundra) return -1;
+      if (w.isWater(i)) return -1;
+      const l = w.treesByCell[i];
+      if (l && l.length >= 3) return -1;
+      if (woodTreesAt(w, i) > 0) return -1;
+      if (!bCells) {
+        bCells = [];
+        for (const bb of city.buildings) bCells.push(this.cellOfBuilding(city, bb));
+      }
+      if (bCells.includes(i)) return -1;
+      return i;
+    };
+    for (let a = 0; a < 2; a++) {
+      // look for a stand of trees to spread from
+      let sx = -1;
+      let sy = -1;
+      for (let k = 0; k < 6; k++) {
+        const dx = Math.round((this.rng() * 2 - 1) * R);
+        const dy = Math.round((this.rng() * 2 - 1) * R);
+        if (dx * dx + dy * dy > R2) continue;
+        const x = city.cx + dx;
+        const y = city.cy + dy;
+        if (x < 1 || y < 1 || x >= S - 1 || y >= S - 1) continue;
+        if (woodTreesAt(w, y * S + x) > 0) { sx = x; sy = y; break; }
+      }
+      if (sx >= 0) {
+        const x = sx + Math.floor(this.rng() * 5) - 2;
+        const y = sy + Math.floor(this.rng() * 5) - 2;
+        if (this.rng() >= 0.22) continue;
+        const i = eligible(x, y);
+        if (i >= 0) growTree(w, i, this.rng);
+      } else {
+        // no stand nearby: a rare wind-blown seed takes root in open fertile land
+        const dx = Math.round((this.rng() * 2 - 1) * R);
+        const dy = Math.round((this.rng() * 2 - 1) * R);
+        if (dx * dx + dy * dy > R2) continue;
+        if (this.rng() >= 0.03) continue;
+        const i = eligible(city.cx + dx, city.cy + dy);
+        if (i >= 0) growTree(w, i, this.rng);
+      }
+    }
+  }
+
   // ---------------- jobs & army ----------------
   private assignJobs(city: City, civ: Civ): void {
     const ents = this.game.entities.entities;
-    const villagers: import('../core/types').Entity[] = [];
+    const adults: Entity[] = [];
     for (let k = 0; k < ents.length; k++) {
       const e = ents[k];
-      if (e.alive && e.kind === 'villager' && e.cityId === city.id) villagers.push(e);
+      if (e.alive && e.kind === 'villager' && e.cityId === city.id && e.civId === civ.id && e.age >= CHILD_AGE) adults.push(e);
     }
-    if (villagers.length === 0) {
+    if (adults.length === 0) {
       this.builderCount.set(city.id, 0);
       return;
     }
-    const n = villagers.length;
-    const unbuilt = city.buildings.some((b) => !b.built);
+    const n = adults.length;
     const st = city.stats;
-    const want: Record<string, number> = {
-      builder: unbuilt ? Math.min(3, 1 + Math.floor(n / 10)) : 0,
-      woodcutter: st.forest > 2 || st.jungle > 2 || st.grass > 6 ? Math.min(3, Math.max(1, Math.floor(n / 9))) : 0,
-      miner: st.mountain > 3 ? Math.min(2, Math.floor(n / 12) + (civ.race === 'dwarf' ? 1 : 0)) : 0,
-      farmer: Math.min(st.farms, Math.floor(n * 0.45)),
-    };
-    const cur: Record<string, number> = { builder: 0, woodcutter: 0, miner: 0, farmer: 0 };
-    for (const e of villagers) if (e.role !== 'villager' && cur[e.role] !== undefined) cur[e.role]++;
-    for (const e of villagers) {
-      const role = e.role;
-      if (role !== 'villager' && cur[role] !== undefined) {
-        if (cur[role] <= want[role]) continue;
-        cur[role]--;
-      }
-      // assign to a deficit
-      let chosen = 'villager';
-      for (const key of ['builder', 'woodcutter', 'miner', 'farmer']) {
-        if (cur[key] < want[key]) {
-          cur[key]++;
-          chosen = key;
-          break;
-        }
-      }
-      if (e.role !== chosen) {
-        e.role = chosen as import('../core/types').Role;
-        e.hasWork = false;
-        e.timer = 0;
-        e.state = 'idle';
-        e.task = '';
-        e.targetCell = -1;
-        e.carry = 0;
-        e.stuckT = 0;
-        e.bestDist = 999;
-        e.targetId = 0;
+    const res = city.res;
+    const lvl = city.official ? city.level : 0;
+    const unbuilt = city.buildings.some((b) => !b.built);
+    const want: Record<string, number> = {};
+    const rest: Role[] = ['builder', 'woodcutter', 'miner', 'farmer', 'fisher', 'hunter', 'trader', 'explorer'];
+
+    const firstUnbuilt = city.buildings.find((b) => !b.built);
+    let needWood = false;
+    let needStone = false;
+    if (firstUnbuilt) {
+      const nd = firstUnbuilt.needs || {};
+      const gt = firstUnbuilt.got || {};
+      needWood = (nd.wood || 0) - (gt.wood || 0) > 0.01;
+      needStone = (nd.stone || 0) - (gt.stone || 0) > 0.01;
+    }
+
+    // resources reachable from the settlement: trees for wood, rocks / ore for stone
+    this.ensureOre();
+    const w = this.w;
+    const S = w.size;
+    const scanR = Math.min(15, Math.ceil(5 + city.radius));
+    let nearTrees = 0;
+    let minerPossible = st.mines > 0;
+    for (let dy = -scanR; dy <= scanR; dy++) {
+      const y = city.cy + dy;
+      if (y < 0 || y >= S) continue;
+      for (let dx = -scanR; dx <= scanR; dx++) {
+        const x = city.cx + dx;
+        if (x < 0 || x >= S) continue;
+        if (dx * dx + dy * dy > scanR * scanR) continue;
+        const i = y * S + x;
+        if (woodTreesAt(w, i) > 0) nearTrees++;
+        if (!minerPossible && !w.isWater(i) && w.lava[i] <= 0.15 && w.fire[i] <= 0.2 &&
+          (w.biome[i] === Biome.Mountain || w.elev[i] > 0.66 || w.biome[i] === Biome.Ash || w.ore[i] > 0.24)) minerPossible = true;
       }
     }
+
+    want.builder = unbuilt ? Math.min(4, Math.max(1, Math.floor(n * 0.3))) : 0;
+
+    const woodTarget = 16 + lvl * 10 + (unbuilt ? 14 : 0);
+    const woodNeed = res.wood < woodTarget;
+    const woodPossible = nearTrees > 0;
+    want.woodcutter = woodPossible ? (woodNeed ? Math.min(4, Math.max(1, Math.floor(n * 0.3))) : Math.min(2, Math.floor(n * 0.12))) : 0;
+
+    const stoneNeed = res.stone < 12 + lvl * 8;
+    want.miner = (stoneNeed || st.mines > 0) && minerPossible ? Math.min(4, Math.max(1, Math.floor(n * 0.24)) + (civ.race === 'dwarf' ? 1 : 0)) : 0;
+
+    // only when the stockpile cannot cover the current site do gatherers outrank builders
+    const first: Role[] = [];
+    if (needWood && res.wood < 3 && woodPossible) first.push('woodcutter');
+    if (needStone && res.stone < 2 && minerPossible) first.push('miner');
+    const order: Role[] = [...first, ...rest.filter((r) => !first.includes(r))];
+
+    const farmWork = Math.max(st.farms, city.official ? 1 : 0);
+    want.farmer = Math.min(farmWork, Math.max(0, Math.floor(n * 0.42)));
+
+    want.fisher = st.water > 4 ? Math.min(2, Math.floor(n * 0.14)) : 0;
+
+    const foodLow = res.food < city.foodCap * 0.55;
+    want.hunter = (foodLow || want.farmer < 2) ? Math.min(2, Math.max(city.official ? 1 : 0, Math.floor(n * 0.12))) : 0;
+    if (n < 4) want.hunter = Math.min(want.hunter, 0);
+
+    want.trader = st.markets > 0 ? Math.min(2, Math.max(1, Math.floor(n * 0.08))) : 0;
+    want.explorer = city.official && (lvl >= 3 || city.pop >= 20) && n >= 8 ? 1 : 0;
+
+    const cur: Record<string, number> = {};
+    for (const k of order) cur[k] = 0;
+    const pool: Entity[] = [];
+    for (const e of adults) {
+      if (e.kind === 'villager') pool.push(e);
+    }
+    // single pass in priority order: keep current holders of a role, then fill its
+    // remaining slots from idle villagers / surplus holders of lower-priority roles
+    for (const key of order) {
+      const wnt = want[key] || 0;
+      for (let k = 0; k < pool.length && cur[key] < wnt; k++) {
+        if (pool[k].role === key) {
+          cur[key]++;
+          pool.splice(k, 1);
+          k--;
+        }
+      }
+      while (cur[key] < wnt && pool.length > 0) {
+        let idx = pool.findIndex((e) => e.role === 'villager');
+        if (idx < 0) idx = 0;
+        const e = pool.splice(idx, 1)[0];
+        this.setRole(e, city, key);
+        cur[key]++;
+      }
+    }
+    for (const e of pool) this.setRole(e, city, 'villager');
     this.builderCount.set(city.id, cur.builder);
+  }
+
+  private setRole(e: Entity, city: City, role: Role): void {
+    if (e.role === role) return;
+    if (e.haulAmt > 0) {
+      const hk = CARRY_KIND[e.haulKind];
+      if (hk) this.addCityRes(city, hk, e.haulAmt);
+    }
+    e.role = role;
+    e.hasWork = false;
+    e.timer = 0;
+    e.state = 'idle';
+    e.task = '';
+    e.targetCell = -1;
+    e.carry = 0;
+    e.stuckT = 0;
+    e.bestDist = 999;
+    e.targetId = 0;
+    e.jobIdx = -1;
+    e.haulKind = 0;
+    e.haulAmt = 0;
+    e.path = null;
+    e.pathI = 0;
   }
 
   private manageArmy(civ: Civ): void {
     const ents = this.game.entities.entities;
     const order = this.getArmyOrder(civ);
     let barracks = 0;
+    let officialCities = 0;
     for (const id of civ.cities) {
       const c = this.cityById.get(id);
-      if (c) barracks += c.stats.barracks;
+      if (!c || !c.official) continue;
+      officialCities++;
+      barracks += c.stats.barracks;
     }
-    const soldiers: import('../core/types').Entity[] = [];
-    const villagers: import('../core/types').Entity[] = [];
+    const soldiers: Entity[] = [];
+    const villagers: Entity[] = [];
     for (let k = 0; k < ents.length; k++) {
       const e = ents[k];
       if (!e.alive || e.civId !== civ.id) continue;
@@ -706,17 +1395,28 @@ export class CivSystem {
       else if (e.kind === 'villager') villagers.push(e);
     }
     civ.soldiers = soldiers.length;
+    if (officialCities === 0) {
+      for (const e of soldiers) {
+        e.kind = 'villager';
+        e.role = 'villager';
+        e.hp = e.maxHp = SPECIES[civ.race].hp;
+        e.scale = SPECIES[civ.race].scale;
+        e.state = 'idle';
+        e.timer = 1 + Math.random() * 2;
+      }
+      civ.soldiers = this.game.entities.countCivSoldiers(civ.id);
+      return;
+    }
     const desired = order
-      ? Math.min(14 + barracks * 5, Math.floor(civ.pop * 0.42))
+      ? Math.min(16 + barracks * 5, Math.floor(civ.pop * 0.42))
       : Math.min(6, 1 + barracks * 2);
     let deficit = desired - soldiers.length;
     const peaceCap = Math.floor(civ.pop * 0.2);
     if (deficit > 0 && civ.pop >= 6 && (order || soldiers.length < peaceCap)) {
-      // convert villagers (prefer ones from cities with barracks / not builders)
       for (let k = villagers.length - 1; k >= 0 && deficit > 0; k--) {
         if (civ.gold < 6) break;
         const e = villagers[k];
-        if (e.role === 'builder') continue;
+        if (e.role === 'builder' || e.age < CHILD_AGE) continue;
         const city = this.cityById.get(e.cityId);
         if (city && city.pop <= 3) continue;
         e.kind = 'soldier';
@@ -735,6 +1435,7 @@ export class CivSystem {
         e.stuckT = 0;
         e.bestDist = 999;
         e.targetId = 0;
+        e.jobIdx = -1;
         civ.gold -= 6;
         deficit--;
       }
@@ -760,7 +1461,7 @@ export class CivSystem {
     civ.soldiers = this.game.entities.countCivSoldiers(civ.id);
   }
 
-  notifyKill(civ: Civ, victim: import('../core/types').Entity): void {
+  notifyKill(civ: Civ, victim: Entity): void {
     civ.kills++;
     const other = this.civById.get(victim.civId);
     if (other) {
@@ -784,7 +1485,6 @@ export class CivSystem {
       ? `Союзник вступает в войну: ${a.name} против ${b.name}`
       : `Война объявлена: ${a.name} против ${b.name}!`, cap ? cap.cx + 0.5 : undefined, cap ? cap.cy + 0.5 : undefined);
     if (!calledToArms) {
-      // call allies of a
       for (const c of this.civs) {
         if (!c.alive || c.id === a.id || c.id === b.id) continue;
         const rAc = a.rel[c.id];
@@ -794,7 +1494,6 @@ export class CivSystem {
         }
       }
     }
-    // defensive allies of b join
     for (const c of this.civs) {
       if (!c.alive || c.id === a.id || c.id === b.id) continue;
       const rBc = b.rel[c.id];
@@ -813,7 +1512,6 @@ export class CivSystem {
     rel.op = Math.max(rel.op, -28);
     delete a.warPlans[b.id];
     delete b.warPlans[a.id];
-    // send soldiers home
     const ents = this.game.entities.entities;
     for (const e of ents) {
       if (e.alive && e.kind === 'soldier' && (e.civId === a.id || e.civId === b.id)) {
@@ -856,6 +1554,14 @@ export class CivSystem {
       }
     }
     return best;
+  }
+
+  private hasOfficialCity(civ: Civ): boolean {
+    for (const id of civ.cities) {
+      const c = this.cityById.get(id);
+      if (c && c.official) return true;
+    }
+    return false;
   }
 
   private ensureComponents(): void {
@@ -910,6 +1616,7 @@ export class CivSystem {
   private diplomacy(civ: Civ, tick: number): void {
     for (const other of this.civs) {
       if (!other.alive || other.id === civ.id) continue;
+      if (!this.hasOfficialCity(other)) continue;
       const rel = civ.rel[other.id];
       if (!rel) continue;
       if (tick < rel.until && rel.state === 'truce') continue;
@@ -976,7 +1683,6 @@ export class CivSystem {
       const target = plan ? this.cityById.get(plan.targetCity) : undefined;
       const needPlan = !plan || plan.targetCity < 0 || tick - plan.tick > 300 || !target || target.civId !== enemyId;
       if (!needPlan) continue;
-      // pick closest pair
       let bestFrom: City | null = null;
       let bestTarget: City | null = null;
       let bestD = Infinity;
@@ -1041,7 +1747,9 @@ export class CivSystem {
       const b = built.splice(idx, 1)[0];
       b.built = false;
       b.progress = 0;
-      city.builtCount = Math.max(0, city.builtCount - 1);
+      if (!b.needs) b.needs = { ...specFor(b.type, b.variant || 0).needs };
+      b.got = {};
+      this.recountCity(city);
       const bx = city.cx + 0.5 + b.ox;
       const by = city.cy + 0.5 + b.oz;
       this.game.fx?.burstAt(bx, by, 'explosion', 1.1);
@@ -1052,13 +1760,16 @@ export class CivSystem {
   private releaseOwner(civId: number): void {
     const w = this.w;
     const tag = civId + 1;
+    let any = false;
     for (let i = 0; i < TILES; i++) {
       if (w.owner[i] === tag) {
         w.owner[i] = 0;
         recomputeColor(w, i);
         w.markDirtyCell(i);
+        any = true;
       }
     }
+    if (any) w.territoryVersion++;
   }
 
   private captureCity(city: City, newCiv: Civ): void {
@@ -1068,12 +1779,20 @@ export class CivSystem {
     const oldPop = city.pop;
     oldCiv.cities = oldCiv.cities.filter((id) => id !== city.id);
 
-    // territory repaint
-    const rad = Math.max(5, this.claimTarget(city));
-    this.repaintTerritory(newCiv.id, city.cx, city.cy, rad, oldCiv.id + 1);
-    this.repaintTerritory(newCiv.id, city.cx, city.cy, 3.2, 0);
+    // territory changes hands
+    this.recolorCityCells(city, newCiv.id);
+    if (!wasCapital) {
+      city.capital = false;
+      city.color = shadeColor(newCiv.color, city.id % 2 === 0 ? 0.16 : -0.1);
+    } else {
+      city.color = newCiv.color;
+    }
+    this.w.cityColors[city.id] = hexToLinear(city.color);
+    for (let i = 0; i < TILES; i++) {
+      if (this.w.cityOwner[i] === city.id + 1) { recomputeColor(this.w, i); this.w.markDirtyCell(i); }
+    }
+    this.w.territoryVersion++;
 
-    // units
     const ents = this.game.entities.entities;
     let newPop = 0;
     for (let k = ents.length - 1; k >= 0; k--) {
@@ -1083,7 +1802,6 @@ export class CivSystem {
         this.notifyKill(newCiv, e);
         this.game.entities.killEntity(e, 'battle');
       } else if (e.cityId === city.id) {
-        // convert to the conqueror
         e.civId = newCiv.id;
         e.path = null;
         e.state = 'idle';
@@ -1095,6 +1813,7 @@ export class CivSystem {
         e.stuckT = 0;
         e.bestDist = 999;
         e.targetId = 0;
+        e.jobIdx = -1;
         e.role = e.kind === 'settler' ? 'villager' : e.role;
         if (e.kind === 'settler') e.kind = 'villager';
         if (e.kind === 'villager') newPop++;
@@ -1103,8 +1822,8 @@ export class CivSystem {
     oldCiv.pop = Math.max(0, oldCiv.pop - oldPop);
     oldCiv.soldiers = this.game.entities.countCivSoldiers(oldCiv.id);
 
-    // spoils & ruins
     newCiv.gold += 12 + city.level * 6;
+    city.res.gold = 0;
     for (let k = city.buildings.length - 1; k >= 0; k--) {
       const b = city.buildings[k];
       if (b.type === 'townhall') continue;
@@ -1114,12 +1833,13 @@ export class CivSystem {
       } else if (r < 0.6 && b.built) {
         b.built = false;
         b.progress = 0;
+        if (!b.needs) b.needs = { ...specFor(b.type, b.variant || 0).needs };
+        b.got = {};
       }
     }
-    city.builtCount = city.buildings.filter((b) => b.built).length;
 
     city.civId = newCiv.id;
-    city.pop = newPop;
+    city.pop = 0;
     city.hp = Math.round(city.maxHp * 0.5);
     city.underSiege = 0;
     city.unhappyTicks = 0;
@@ -1134,10 +1854,9 @@ export class CivSystem {
 
     const colorNum = parseInt(newCiv.color.slice(1), 16);
     this.game.fx?.ringAt(city.cx + 0.5, city.cy + 0.5, 6, colorNum, 1.0);
-    this.emitMulti([oldCiv, newCiv], 'captured', `Город ${city.name} перешёл к ${newCiv.name} (захвачен у ${oldCiv.name})`, city.cx + 0.5, city.cy + 0.5);
+    this.emitMulti([oldCiv, newCiv], 'captured', `Город ${cityLabel(city)} перешёл к ${newCiv.name} (захвачен у ${oldCiv.name})`, city.cx + 0.5, city.cy + 0.5);
 
     if (oldCiv.cities.length === 0) {
-      this.cityById.delete(city.id);
       this.destroyCiv(oldCiv, newCiv);
       return;
     }
@@ -1146,8 +1865,10 @@ export class CivSystem {
       const nc = this.cityById.get(newCapId);
       if (nc) {
         nc.capital = true;
+        nc.color = oldCiv.color;
+        this.w.cityColors[nc.id] = hexToLinear(oldCiv.color);
         oldCiv.capital = nc.id;
-        this.emit(oldCiv, 'capital', `Столица ${oldCiv.name} перенесена в ${nc.name}`, nc.cx + 0.5, nc.cy + 0.5);
+        this.emit(oldCiv, 'capital', `Столица ${oldCiv.name} перенесена в ${cityLabel(nc)}`, nc.cx + 0.5, nc.cy + 0.5);
       }
     }
   }
@@ -1155,14 +1876,22 @@ export class CivSystem {
   destroyCiv(civ: Civ, by?: Civ): void {
     if (!civ.alive) return;
     civ.alive = false;
-    civ.cities = [];
-    civ.pop = 0;
-    civ.soldiers = 0;
     const ents = this.game.entities.entities;
     for (let k = ents.length - 1; k >= 0; k--) {
       const e = ents[k];
       if (e.alive && e.civId === civ.id) this.game.entities.killEntity(e, 'civ_gone');
     }
+    for (const id of civ.cities) {
+      const city = this.cityById.get(id);
+      if (!city) continue;
+      this.clearCityCells(city);
+      const idx = this.cities.indexOf(city);
+      if (idx >= 0) this.cities.splice(idx, 1);
+      this.cityById.delete(id);
+    }
+    civ.cities = [];
+    civ.pop = 0;
+    civ.soldiers = 0;
     this.releaseOwner(civ.id);
     for (const c of this.civs) {
       delete c.warPlans[civ.id];
@@ -1176,6 +1905,31 @@ export class CivSystem {
     this.emit(civ, 'destroyed', by ? `Государство ${civ.name} пало под ударами ${by.name}` : `Государство ${civ.name} исчезло с лица земли`);
   }
 
+  private abandonCity(city: City): void {
+    const civ = this.civById.get(city.civId);
+    const w = this.w;
+    this.clearCityCells(city);
+    const idx = this.cities.indexOf(city);
+    if (idx >= 0) this.cities.splice(idx, 1);
+    this.cityById.delete(city.id);
+    if (!civ) return;
+    civ.cities = civ.cities.filter((id) => id !== city.id);
+    this.emit(civ, 'destroyed', `Поселение ${city.official ? city.name : 'Стоянка основателей'} опустело и было покинуто`, city.cx + 0.5, city.cy + 0.5);
+    if (civ.cities.length === 0) {
+      this.destroyCiv(civ);
+      return;
+    }
+    if (city.capital) {
+      const nc = this.cityById.get(civ.cities[0]);
+      if (nc) {
+        nc.capital = true;
+        nc.color = civ.color;
+        w.cityColors[nc.id] = hexToLinear(civ.color);
+        civ.capital = nc.id;
+      }
+    }
+  }
+
   private revolt(city: City): void {
     const oldCiv = this.civById.get(city.civId);
     if (!oldCiv || oldCiv.cities.length <= 1) {
@@ -1186,6 +1940,8 @@ export class CivSystem {
     oldCiv.cities = oldCiv.cities.filter((id) => id !== city.id);
     city.civId = newCiv.id;
     city.capital = true;
+    city.color = newCiv.color;
+    this.w.cityColors[city.id] = hexToLinear(newCiv.color);
     city.hp = city.maxHp;
     city.happiness = 58;
     city.unhappyTicks = 0;
@@ -1196,19 +1952,24 @@ export class CivSystem {
     newCiv.foundedTick = this.w.tick;
     const oldPop = city.pop;
     const ents = this.game.entities.entities;
-    let pop = 0;
     for (let k = 0; k < ents.length; k++) {
       const e = ents[k];
       if (!e.alive || e.civId !== oldCiv.id || e.cityId !== city.id) continue;
       e.civId = newCiv.id;
-      if (e.kind === 'villager') pop++;
+      e.jobIdx = -1;
+      e.carry = 0;
+      e.task = '';
+      e.state = 'idle';
     }
     oldCiv.pop = Math.max(0, oldCiv.pop - oldPop);
-    city.pop = pop;
-    newCiv.pop = pop;
-    this.repaintTerritory(newCiv.id, city.cx, city.cy, this.claimTarget(city), oldCiv.id + 1);
+    this.recolorCityCells(city, newCiv.id);
+    for (let i = 0; i < TILES; i++) {
+      if (this.w.cityOwner[i] === city.id + 1) { recomputeColor(this.w, i); this.w.markDirtyCell(i); }
+    }
+    this.w.territoryVersion++;
     this.recountCity(city);
-    // war of independence
+    newCiv.pop = city.pop;
+    logCity(city, this.w, `Восстание! Поселение провозгласило независимость.`);
     const rel: Relation = { op: -70, state: 'war', until: 0, trade: false, warStart: this.w.tick };
     newCiv.rel[oldCiv.id] = rel;
     oldCiv.rel[newCiv.id] = rel;
@@ -1216,6 +1977,88 @@ export class CivSystem {
     newCiv.warPlans[oldCiv.id] = { targetCity: -1, fromCity: -1, path: null, tick: -999, failed: false };
     this.emitMulti([oldCiv, newCiv], 'revolt', `Город ${city.name} восстал и провозгласил государство ${newCiv.name}`, city.cx + 0.5, city.cy + 0.5);
     this.game.fx?.ringAt(city.cx + 0.5, city.cy + 0.5, 6, parseInt(newCiv.color.slice(1), 16), 1.0);
+  }
+
+  /** peaceful unification of two friendly settlements of the same race into one state */
+  private mergeCivs(keep: Civ, join: Civ): void {
+    for (const id of join.cities) {
+      const city = this.cityById.get(id);
+      if (!city) continue;
+      city.civId = keep.id;
+      city.unhappyTicks = 0;
+      if (city.capital) city.capital = false;
+      this.recolorCityCells(city, keep.id);
+      for (let i = 0; i < TILES; i++) {
+        if (this.w.cityOwner[i] === city.id + 1) { recomputeColor(this.w, i); this.w.markDirtyCell(i); }
+      }
+      keep.cities.push(id);
+      logCity(city, this.w, `Поселение вошло в состав государства ${keep.name}.`);
+    }
+    const ents = this.game.entities.entities;
+    for (let k = 0; k < ents.length; k++) {
+      const e = ents[k];
+      if (e.alive && e.civId === join.id) {
+        e.civId = keep.id;
+        e.jobIdx = -1;
+        e.carry = 0;
+      }
+    }
+    keep.pop += join.pop;
+    keep.soldiers += join.soldiers;
+    keep.gold += join.gold;
+    keep.culture += join.culture * 0.5;
+    keep.peakPop = Math.max(keep.peakPop, keep.pop);
+    keep.peakCities = Math.max(keep.peakCities, keep.cities.length);
+    keep.history.push(...join.history.slice(-10));
+    join.alive = false;
+    join.cities = [];
+    join.pop = 0;
+    join.soldiers = 0;
+    const joinTag = join.id + 1;
+    for (let i = 0; i < TILES; i++) {
+      if (this.w.owner[i] === joinTag) {
+        this.w.owner[i] = keep.id + 1;
+        recomputeColor(this.w, i);
+        this.w.markDirtyCell(i);
+      }
+    }
+    this.w.territoryVersion++;
+    for (const o of this.civs) {
+      if (!o.alive || o.id === keep.id || o.id === join.id) continue;
+      const rj = o.rel[join.id];
+      const rk = keep.rel[o.id];
+      if (rj) {
+        if (rk) {
+          rk.op = clamp(Math.max(rk.op, rj.op), -100, 100);
+          if (rj.trade) rk.trade = true;
+          if (rj.state === 'alliance' && rk.state === 'peace') rk.state = 'alliance';
+          o.rel[keep.id] = rk;
+        } else {
+          keep.rel[o.id] = rj;
+          o.rel[keep.id] = rj;
+        }
+        delete o.rel[join.id];
+      }
+      delete o.warPlans[join.id];
+    }
+    delete keep.rel[join.id];
+    delete keep.warPlans[join.id];
+    this.emitMulti([keep, join], 'alliance', `${keep.name} и ${join.name} объединились в единое государство ${keep.name}`, undefined, undefined);
+  }
+
+  private considerMerge(civ: Civ, _tick: number): void {
+    for (const other of this.civs) {
+      if (!other.alive || other.id === civ.id) continue;
+      if (other.race !== civ.race) continue;
+      const rel = civ.rel[other.id];
+      if (!rel || rel.state !== 'peace' || rel.op < 60) continue;
+      if (civ.cities.length + other.cities.length > 8) continue;
+      if (this.rng() > 0.08) continue;
+      const keep = (civ.cities.length > other.cities.length || (civ.cities.length === other.cities.length && civ.pop >= other.pop)) ? civ : other;
+      const join = keep === civ ? other : civ;
+      this.mergeCivs(keep, join);
+      return;
+    }
   }
 
   // ---------------- new cities ----------------
@@ -1229,9 +2072,9 @@ export class CivSystem {
     return n;
   }
 
-  private siteScore(civ: Civ, x: number, y: number): number {
+  private siteScoreRace(race: RaceId, x: number, y: number): number {
     const w = this.w;
-    const def = RACES[civ.race];
+    const def = RACES[race];
     let score = 0;
     for (let dy = -2; dy <= 2; dy++) {
       for (let dx = -2; dx <= 2; dx++) {
@@ -1253,44 +2096,42 @@ export class CivSystem {
   }
 
   private considerNewCity(civ: Civ, tick: number): void {
-    const maxCities = Math.min(7, 2 + Math.floor(civ.peakPop / 22));
+    const maxCities = Math.min(7, 1 + Math.floor(civ.peakPop / 20));
     if (civ.cities.length >= maxCities) return;
-    const cost = 45 + 25 * civ.cities.length;
+    const cost = 30 + 20 * civ.cities.length;
     if (civ.gold < cost) return;
     if (this.countSettlers(civ) > 0) return;
     const w = this.w;
     const S = w.size;
-    const needPop = 11 + civ.cities.length * 2;
-    // candidate parent cities
+    const needPop = 14 + civ.cities.length * 2;
     const parents = civ.cities
       .map((id) => this.cityById.get(id))
-      .filter((c): c is City => !!c && c.pop >= needPop && tick >= c.nextSettle)
+      .filter((c): c is City => !!c && c.official && c.level >= 2 && c.pop >= needPop && tick >= c.nextSettle)
       .sort((a, b) => b.pop - a.pop);
     if (parents.length === 0) return;
     const parent = parents[0];
     let best: { x: number; y: number; s: number } | null = null;
-    for (let k = 0; k < 26; k++) {
+    for (let k = 0; k < 30; k++) {
       const ang = this.rng() * Math.PI * 2;
-      const dist = 10 + this.rng() * 14;
+      const dist = 11 + this.rng() * 15;
       const x = Math.floor(parent.cx + Math.cos(ang) * dist);
       const y = Math.floor(parent.cy + Math.sin(ang) * dist);
       if (x < 3 || y < 3 || x >= S - 3 || y >= S - 3) continue;
       const ci = y * S + x;
       if (!this.game.terrain.setPassableCheck(ci)) continue;
-      // surrounding cells passable
       let okN = 0;
       for (const d of [1, -1, S, -S, S + 1, S - 1, -S + 1, -S - 1]) if (this.game.terrain.setPassableCheck(ci + d)) okN++;
       if (okN < 5) continue;
       if (w.lava[ci] > 0.05 || w.fire[ci] > 0.2) continue;
+      if (w.cityOwner[ci] !== 0 || w.owner[ci] !== 0) continue;
       let tooClose = false;
       for (const c of this.cities) {
-        if (Math.hypot(c.cx - x, c.cy - y) < 8.5) { tooClose = true; break; }
+        if (Math.hypot(c.cx - x, c.cy - y) < 9) { tooClose = true; break; }
       }
       if (tooClose) continue;
-      // connectivity to parent
       this.ensureComponents();
       if (this.comp[ci] !== this.comp[parent.cy * S + parent.cx]) continue;
-      const sc = this.siteScore(civ, x, y) + this.rng() * 2;
+      const sc = this.siteScoreRace(civ.race, x, y) + this.rng() * 2;
       if (!best || sc > best.s) best = { x, y, s: sc };
     }
     if (!best) {
@@ -1298,45 +2139,178 @@ export class CivSystem {
       return;
     }
     const site = best;
-    // reserve 4 settlers from the parent
-    const send = Math.min(4, Math.max(1, parent.pop - 2));
-    if (parent.pop - send < 2) return;
-    parent.pop -= send;
-    parent.nextSettle = tick + 600 + Math.floor(this.rng() * 500);
+    const send = Math.min(4, Math.max(2, Math.floor(parent.pop * 0.2)));
+    if (parent.pop - send < 4) return;
+    const nc = this.createFoundingCity(civ, site.x, site.y, { capital: false, silent: true });
+    if (!nc) {
+      parent.nextSettle = tick + 200;
+      return;
+    }
+    parent.nextSettle = tick + 550 + Math.floor(this.rng() * 450);
     civ.gold -= cost;
-    // spawn settlers (each is reserved in the new city's pop via killEntity bookkeeping)
     let spawned = 0;
     for (let k = 0; k < send; k++) {
       const a = (k / send) * Math.PI * 2;
       const px = parent.cx + 0.5 + Math.cos(a) * 1.2;
       const py = parent.cy + 0.5 + Math.sin(a) * 1.2;
       if (!this.game.entities.passableAt(px, py)) continue;
-      const e = this.game.entities.spawnEntity(civ.race, px, py, 'settler', { civId: civ.id, cityId: -1, role: 'settler' });
+      const e = this.game.entities.spawnEntity(civ.race, px, py, 'settler', {
+        civId: civ.id, cityId: nc.id, role: 'settler', name: randPersonName(this.rng, civ.race), age: (20 + Math.random() * 18) * 24,
+      });
       if (e) spawned++;
     }
     if (spawned === 0) {
-      parent.pop += send;
+      // roll back camp: remove camp city
+      civ.cities = civ.cities.filter((id) => id !== nc.id);
+      this.cities = this.cities.filter((c) => c.id !== nc.id);
+      this.cityById.delete(nc.id);
+      this.clearCityCells(nc);
       civ.gold += cost;
       return;
     }
-    const nc = this.foundCity(civ, site.x, site.y, { capital: false, noSpawn: true, silent: true, pop: spawned });
-    if (!nc) {
-      parent.pop += send;
-      civ.gold += cost;
-      return;
-    }
-    // assign the new city id to the settlers in transit
-    const ents = this.game.entities.entities;
-    let left = spawned;
-    for (let k = ents.length - 1; k >= 0 && left > 0; k--) {
-      const e = ents[k];
-      if (e.alive && e.kind === 'settler' && e.civId === civ.id && e.cityId === -1) {
-        e.cityId = nc.id;
-        left--;
+    parent.pop = Math.max(0, parent.pop - spawned);
+    logCity(parent, w, `Переселенцы (${spawned} чел.) отправились основывать новое поселение.`);
+    this.emit(civ, 'city', `Переселенцы из ${parent.name} отправились основывать новое поселение`, site.x + 0.5, site.y + 0.5);
+  }
+
+  // ---------------- nomad founding ----------------
+  private pickNomadSite(race: RaceId, mx: number, my: number): { x: number; y: number } | null {
+    const w = this.w;
+    const S = w.size;
+    let best: { x: number; y: number; s: number } | null = null;
+    for (let k = 0; k < 18; k++) {
+      const a = this.rng() * Math.PI * 2;
+      const r = k < 10 ? this.rng() * 4.5 : 3 + this.rng() * 5;
+      const x = Math.floor(mx + Math.cos(a) * r);
+      const y = Math.floor(my + Math.sin(a) * r);
+      if (x < 3 || y < 3 || x >= S - 3 || y >= S - 3) continue;
+      const ci = y * S + x;
+      if (!this.game.terrain.setPassableCheck(ci)) continue;
+      if (w.isWater(ci) || w.lava[ci] > 0.05 || w.fire[ci] > 0.2) continue;
+      if (w.cityOwner[ci] !== 0 || w.owner[ci] !== 0) continue;
+      let okN = 0;
+      for (const d of [1, -1, S, -S, S + 1, S - 1, -S + 1, -S - 1]) if (this.game.terrain.setPassableCheck(ci + d)) okN++;
+      if (okN < 5) continue;
+      let tooClose = false;
+      for (const c of this.cities) {
+        if (Math.hypot(c.cx - x, c.cy - y) < 8.5) { tooClose = true; break; }
       }
+      if (tooClose) continue;
+      this.ensureOre();
+      let score = this.siteScoreRace(race, x, y);
+      // trees nearby
+      let trees = 0;
+      for (let dy = -7; dy <= 7; dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= S) continue;
+        for (let dx = -7; dx <= 7; dx++) {
+          const xx = x + dx;
+          if (xx < 0 || xx >= S) continue;
+          if (dx * dx + dy * dy > 49) continue;
+          if (w.treesByCell[yy * S + xx]) trees++;
+        }
+      }
+      score += Math.min(3, trees * 0.4);
+      // stone & ore nearby
+      let rocks = 0;
+      let water = false;
+      for (let dy = -9; dy <= 9; dy++) {
+        const yy = y + dy;
+        if (yy < 1 || yy >= S - 1) continue;
+        for (let dx = -9; dx <= 9; dx++) {
+          const xx = x + dx;
+          if (xx < 1 || xx >= S - 1) continue;
+          if (dx * dx + dy * dy > 81) continue;
+          const j = yy * S + xx;
+          if (w.ore[j] > 0.28 || (w.biome[j] as Biome) === Biome.Mountain) rocks++;
+          if (w.isWater(j)) water = true;
+        }
+      }
+      score += Math.min(2.5, rocks * 0.16);
+      if (water) score += 1.3;
+      score += this.rng() * 1.4;
+      if (!best || score > best.s) best = { x, y, s: score };
     }
-    nc.pop = spawned;
-    this.emit(civ, 'city', `Переселенцы из ${parent.name} основали город ${nc.name}`, site.x + 0.5, site.y + 0.5);
+    if (!best || best.s < 0.6) return null;
+    return { x: best.x, y: best.y };
+  }
+
+  /** called by nomad AI; when a same-race group is big enough the leader evaluates a site */
+  tryFoundFromNomads(e: Entity): boolean {
+    const w = this.w;
+    if (e.civId >= 0 || e.kind !== 'villager') return false;
+    if (w.tick - e.orderTick < 24) return false;
+    e.orderTick = w.tick;
+    if (e.state === 'flee') return false;
+    const R = 11;
+    const ents = this.game.entities.entities;
+    const members: Entity[] = [];
+    for (let k = 0; k < ents.length; k++) {
+      const o = ents[k];
+      if (!o.alive || o.kind !== 'villager' || o.civId >= 0 || o.species !== e.species) continue;
+      if (o.state === 'flee') continue;
+      if (Math.hypot(o.x - e.x, o.y - e.y) > R) continue;
+      members.push(o);
+      if (members.length > 24) break;
+    }
+    if (members.length < NOMAD_GROUP_MIN) return false;
+    for (const m of members) if (m.id < e.id) return false; // only the lowest id decides
+    let mx = 0;
+    let my = 0;
+    for (const m of members) { mx += m.x; my += m.y; }
+    mx /= members.length;
+    my /= members.length;
+    const site = this.pickNomadSite(e.species as RaceId, mx, my);
+    if (!site) return false;
+    this.foundCityFromNomads(e.species as RaceId, site.x, site.y, members);
+    return true;
+  }
+
+  foundCityFromNomads(race: RaceId, x: number, y: number, members: Entity[]): City | null {
+    const civ = this.createCiv(race);
+    const city = this.createFoundingCity(civ, x, y, { capital: true });
+    if (!city) {
+      this.destroyCiv(civ);
+      return null;
+    }
+    let rw = 0;
+    let rs = 0;
+    let rf = 0;
+    for (const m of members) {
+      rw += m.invWood || 0;
+      rs += m.invStone || 0;
+      rf += m.invFood || 0;
+      m.civId = civ.id;
+      m.cityId = city.id;
+      m.kind = 'villager';
+      m.role = 'villager';
+      m.state = 'idle';
+      m.timer = 0.4 + this.rng() * 2;
+      m.task = '';
+      m.targetCell = -1;
+      m.targetId = 0;
+      m.jobIdx = -1;
+      m.haulKind = 0;
+      m.haulAmt = 0;
+      m.carry = 0;
+      m.path = null;
+      m.pathI = 0;
+      m.stuckT = 0;
+      m.bestDist = 999;
+      m.hasWork = false;
+      m.invWood = 0;
+      m.invStone = 0;
+      m.invFood = 0;
+      m.think = 4 + this.rng() * 10;
+    }
+    city.res.wood += rw;
+    city.res.stone += rs;
+    city.res.food += rf;
+    city.food = city.res.food;
+    this.recountCity(city);
+    this.emit(civ, 'city', `Странники (${RACES[race].name.toLowerCase()}) разбили лагерь основателей`, city.cx + 0.5, city.cy + 0.5);
+    this.game.fx?.ringAt(city.cx + 0.5, city.cy + 0.5, 3.5, parseInt(civ.color.slice(1), 16), 0.7);
+    return city;
   }
 
   // ---------------- think ----------------
@@ -1347,29 +2321,38 @@ export class CivSystem {
       this.destroyCiv(civ);
       return;
     }
-    // sync population
+    // sync shared resource totals from settlement stockpiles
     let pop = 0;
     let food = 0;
+    let wood = 0;
+    let stone = 0;
+    let official = 0;
     for (const id of civ.cities) {
       const c = this.cityById.get(id);
       if (!c) continue;
       pop += c.pop;
-      food += c.food;
+      food += c.res.food;
+      wood += c.res.wood;
+      stone += c.res.stone;
+      if (c.official) official++;
     }
     civ.pop = pop;
     civ.food = food;
+    civ.wood = wood;
+    civ.stone = stone;
     civ.soldiers = this.game.entities.countCivSoldiers(civ.id);
     civ.peakPop = Math.max(civ.peakPop, civ.pop);
     civ.peakCities = Math.max(civ.peakCities, civ.cities.length);
 
-    // economy trickle
-    const temples = civ.cities.reduce((n, id) => n + (this.cityById.get(id)?.stats.temples || 0), 0);
-    civ.gold += 0.05 * civ.pop + 0.03 * civ.culture + 0.4;
-    civ.culture += 0.014 * civ.pop + 0.05 * temples + 0.02;
-    if (civ.tech < 15 && civ.culture >= (civ.tech + 1) * 16) {
-      civ.culture -= (civ.tech + 1) * 16;
-      civ.tech++;
-      this.emit(civ, 'tech', `${civ.name}: технологии достигли уровня ${civ.tech}`);
+    if (official > 0) {
+      const temples = civ.cities.reduce((n, id) => n + (this.cityById.get(id)?.stats.temples || 0), 0);
+      civ.gold += 0.05 * civ.pop + 0.03 * civ.culture + 0.4;
+      civ.culture += 0.014 * civ.pop + 0.05 * temples + 0.02;
+      if (civ.tech < 15 && civ.culture >= (civ.tech + 1) * 16) {
+        civ.culture -= (civ.tech + 1) * 16;
+        civ.tech++;
+        this.emit(civ, 'tech', `${civ.name}: технологии достигли уровня ${civ.tech}`);
+      }
     }
 
     // jobs
@@ -1378,13 +2361,16 @@ export class CivSystem {
       if (c) this.assignJobs(c, civ);
     }
     this.manageArmy(civ);
-    this.diplomacy(civ, tick);
-    this.warManagement(civ, tick);
-    this.considerNewCity(civ, tick);
+    if (official > 0) {
+      this.diplomacy(civ, tick);
+      this.warManagement(civ, tick);
+      this.considerNewCity(civ, tick);
+      this.considerMerge(civ, tick);
+    }
 
     // ruler
     civ.rulerAge += 40 / TICKS_PER_DAY;
-    if (tick >= civ.nextRulerChange) {
+    if (tick >= civ.nextRulerChange && official > 0) {
       const r = randRuler(this.rng, civ.race);
       civ.ruler = r.name;
       civ.title = r.title;
@@ -1397,7 +2383,7 @@ export class CivSystem {
     for (const id of civ.cities) {
       if (id === civ.capital) continue;
       const c = this.cityById.get(id);
-      if (!c) continue;
+      if (!c || !c.official) continue;
       if (c.happiness < 22) {
         c.unhappyTicks++;
         if (c.unhappyTicks >= 200 && this.rng() < 0.03) {
@@ -1413,12 +2399,10 @@ export class CivSystem {
   // ---------------- main update ----------------
   update(tick: number): void {
     if (this.starveCooldown > 0) this.starveCooldown--;
-    // staggered city updates
     for (let k = 0; k < this.cities.length; k++) {
       const c = this.cities[k];
       if ((tick + c.id * 3) % 10 === 0) this.updateCity(c, tick);
     }
-    // civ think
     for (let k = 0; k < this.civs.length; k++) {
       const c = this.civs[k];
       if (c.alive && tick >= c.nextThink) this.think(c, tick);
@@ -1426,41 +2410,60 @@ export class CivSystem {
   }
 
   // ---------------- population setup ----------------
+  /** populate the world with nomad bands: they will explore and found settlements themselves */
   foundStartingCivs(): void {
     const w = this.w;
     const S = w.size;
     const chosen: { x: number; y: number }[] = [];
     for (const race of RACE_ORDER) {
-      const civ = this.createCiv(race);
-      let best: { x: number; y: number; s: number } | null = null;
-      for (let k = 0; k < 1200; k++) {
-        const x = 6 + Math.floor(this.rng() * (S - 12));
-        const y = 6 + Math.floor(this.rng() * (S - 12));
-        const i = y * S + x;
-        if (!this.game.terrain.setPassableCheck(i)) continue;
-        if (w.elev[i] > 0.72) continue;
-        let okN = 0;
-        for (const d of [1, -1, S, -S, S + 1, S - 1, -S + 1, -S - 1]) if (this.game.terrain.setPassableCheck(i + d)) okN++;
-        if (okN < 6) continue;
-        let tooClose = false;
-        for (const c of chosen) if (Math.hypot(c.x - x, c.y - y) < 36) { tooClose = true; break; }
-        if (tooClose) continue;
-        const sc = this.siteScore(civ, x, y) + this.rng() * 1.5;
-        if (!best || sc > best.s) best = { x, y, s: sc };
+      for (let band = 0; band < 2; band++) {
+        let best: { x: number; y: number; s: number } | null = null;
+        for (let k = 0; k < 1400; k++) {
+          const x = 6 + Math.floor(this.rng() * (S - 12));
+          const y = 6 + Math.floor(this.rng() * (S - 12));
+          const i = y * S + x;
+          if (!this.game.terrain.setPassableCheck(i)) continue;
+          if (w.elev[i] > 0.72) continue;
+          let okN = 0;
+          for (const d of [1, -1, S, -S, S + 1, S - 1, -S + 1, -S - 1]) if (this.game.terrain.setPassableCheck(i + d)) okN++;
+          if (okN < 6) continue;
+          let tooClose = false;
+          for (const c of chosen) if (Math.hypot(c.x - x, c.y - y) < 20) { tooClose = true; break; }
+          if (tooClose) continue;
+          const sc = this.siteScoreRace(race, x, y) + this.rng() * 1.8;
+          if (!best || sc > best.s) best = { x, y, s: sc };
+        }
+        if (!best) {
+          const alt = this.game.entities.findNearestPassable(S / 2 + (this.rng() - 0.5) * S * 0.6, S / 2 + (this.rng() - 0.5) * S * 0.6, 30);
+          if (alt >= 0) best = { x: alt % S, y: (alt / S) | 0, s: 0 };
+        }
+        if (!best) continue;
+        chosen.push({ x: best.x, y: best.y });
+        this.spawnNomadBand(race, best.x + 0.5, best.y + 0.5, 7);
       }
-      if (!best) {
-        // fallback: any passable cell
-        const alt = this.game.entities.findNearestPassable(S / 2 + (this.rng() - 0.5) * S * 0.6, S / 2 + (this.rng() - 0.5) * S * 0.6, 30);
-        if (alt >= 0) best = { x: alt % S, y: (alt / S) | 0, s: 0 };
-      }
-      if (!best) {
-        civ.alive = false;
-        continue;
-      }
-      chosen.push({ x: best.x, y: best.y });
-      const city = this.foundCity(civ, best.x, best.y, { capital: true, pop: 7 });
-      if (!city) civ.alive = false;
     }
+  }
+
+  private spawnNomadBand(race: RaceId, tx: number, ty: number, count: number): number {
+    let spawned = 0;
+    for (let k = 0; k < count; k++) {
+      const a = (k / count) * Math.PI * 2 + this.rng();
+      const r = 0.4 + this.rng() * 1.6;
+      let px = tx + Math.cos(a) * r;
+      let py = ty + Math.sin(a) * r;
+      if (!this.game.entities.passableAt(px, py)) { px = tx; py = ty; }
+      const e = this.game.entities.spawnEntity(race, px, py, 'villager', {
+        civId: -1, cityId: -1, role: 'villager',
+        name: randPersonName(this.rng, race),
+        age: (18 + this.rng() * 24) * 24,
+        invWood: Math.floor(this.rng() * 2),
+        invStone: Math.floor(this.rng() * 1.5),
+        invFood: 1 + Math.floor(this.rng() * 3),
+        think: 6 + this.rng() * 14,
+      });
+      if (e) spawned++;
+    }
+    return spawned;
   }
 
   populateAnimals(): void {
@@ -1489,43 +2492,21 @@ export class CivSystem {
   }
 
   // ---------------- race tool ----------------
+  /** race tools only summon individual nomads; they decide themselves where to settle */
   spawnPeople(race: RaceId, tx: number, ty: number): SpawnPeopleResult {
     const w = this.w;
     const S = w.size;
     const x = Math.floor(tx);
     const y = Math.floor(ty);
     if (!w.inBounds(x, y)) return { ok: false, msg: 'За пределами мира' };
-    let i = y * S + x;
-    if (!this.game.terrain.setPassableCheck(i)) return { ok: false, msg: 'Здесь нельзя основать поселение' };
-    // existing city of the same race nearby → add settlers
-    for (const c of this.cities) {
-      const civ = this.civById.get(c.civId);
-      if (!civ || civ.race !== race) continue;
-      if (Math.hypot(c.cx - tx, c.cy - ty) < 6.5) {
-        let added = 0;
-        for (let k = 0; k < 3; k++) if (this.spawnVillager(civ, c)) added++;
-        if (added > 0) {
-          this.emit(civ, 'divine', `Божественная сила привела новых жителей в ${c.name}`, c.cx + 0.5, c.cy + 0.5);
-          return { ok: true, msg: `${c.name}: +${added} жителей` };
-        }
-        return { ok: false, msg: 'Не удалось разместить жителей' };
-      }
-    }
-    for (const c of this.cities) {
-      if (Math.hypot(c.cx - tx, c.cy - ty) < 5.5) return { ok: false, msg: 'Слишком близко к другому поселению' };
-    }
-    const owner = w.owner[i];
-    if (owner > 0) {
-      const o = this.civById.get(owner - 1);
-      if (o) return { ok: false, msg: `Земля принадлежит государству ${o.name}` };
-    }
-    const civ = this.createCiv(race);
-    const city = this.foundCity(civ, x, y, { capital: true, pop: 6 });
-    if (!city) {
-      this.destroyCiv(civ);
-      return { ok: false, msg: 'Не удалось основать поселение' };
-    }
-    return { ok: true, msg: `Основано государство ${civ.name} (${city.name})` };
+    const i = y * S + x;
+    if (!this.game.terrain.setPassableCheck(i)) return { ok: false, msg: 'Здесь нельзя призвать существ' };
+    const spawned = this.spawnNomadBand(race, tx, ty, NOMAD_GROUP_MIN);
+    if (spawned === 0) return { ok: false, msg: 'Не удалось разместить странников' };
+    w.addEvent('divine', `На землю призваны странники (${RACES[race].name.toLowerCase()}) — они сами найдут место для поселения`, {
+      x: tx, y: ty, color: RACES[race].color,
+    });
+    return { ok: true, msg: `Призвано странников: ${spawned} (${RACES[race].name}). Они исследуют земли и сами основат поселение` };
   }
 
   // ---------------- info ----------------
@@ -1537,7 +2518,7 @@ export class CivSystem {
         .filter((x): x is City => !!x)
         .map((x) => ({
           id: x.id,
-          name: x.name,
+          name: cityLabel(x),
           pop: x.pop,
           level: x.level,
           capital: x.capital,

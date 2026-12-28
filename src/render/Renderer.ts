@@ -10,6 +10,7 @@ import { TerrainRenderer } from './TerrainRenderer';
 import { WaterRenderer } from './WaterRenderer';
 import { VegetationRenderer } from './VegetationRenderer';
 import { BuildingRenderer } from './BuildingRenderer';
+import { TerritoryRenderer } from './TerritoryRenderer';
 import { EntityRenderer } from './EntityRenderer';
 import { EffectsRenderer } from './EffectsRenderer';
 import { WeatherRenderer } from './WeatherRenderer';
@@ -52,6 +53,7 @@ export class Renderer {
   private water: WaterRenderer;
   private veg: VegetationRenderer;
   private buildings: BuildingRenderer;
+  private territory: TerritoryRenderer;
   private entities: EntityRenderer;
   private weather: WeatherRenderer;
   private composer: EffectComposer | null = null;
@@ -146,6 +148,9 @@ export class Renderer {
     this.scene.add(this.veg.group);
     this.buildings = new BuildingRenderer(engine);
     this.scene.add(this.buildings.group);
+    this.territory = new TerritoryRenderer(engine);
+    this.scene.add(this.territory.group);
+    this.territory.setVisible(engine.showTerritories);
     this.entities = new EntityRenderer(engine);
     this.scene.add(this.entities.group);
     this.fx = new EffectsRenderer(engine);
@@ -233,7 +238,12 @@ export class Renderer {
     this.terrain.rebuildAll();
     this.veg.invalidate();
     this.buildings.invalidate();
+    this.territory.invalidate();
     this.updateSky(this.engine.world.timeOfDay);
+  }
+
+  setTerritoriesVisible(on: boolean): void {
+    this.territory.setVisible(on);
   }
 
   focusOn(tileX: number, tileY: number, dist?: number): void {
@@ -356,6 +366,7 @@ export class Renderer {
     this.terrain.update(time);
     this.veg.update(time);
     this.buildings.update(d);
+    this.territory.update(d);
     this.entities.update(time);
     this.fx.update(d, time);
     this.weather.update(d, time, this.cam.target.x, this.cam.target.z, clamp(this.cam.dist * 0.62, 16, 66));
@@ -376,6 +387,7 @@ export class Renderer {
     this.water.dispose();
     this.veg.dispose();
     this.buildings.dispose();
+    this.territory.dispose();
     this.entities.dispose();
     this.fx.dispose();
     this.weather.dispose();

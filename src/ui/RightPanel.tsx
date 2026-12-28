@@ -70,6 +70,21 @@ function SelectionCard({ sel }: { sel: SelectionInfo }) {
           ))}
         </div>
       )}
+      {sel.sections && sel.sections.length > 0 && (
+        <div className="sc-sections">
+          {sel.sections.map((sec, si) => (
+            <div className="sc-sec" key={si}>
+              <div className="sc-sec-title">{sec.title}</div>
+              {sec.rows.map((r, ri) => (
+                <div className="sc-row" key={ri}>
+                  <span className="k">{r.label}</span>
+                  <span className="v" style={r.color ? { color: r.color } : undefined}>{r.value}</span>
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -282,7 +297,7 @@ function Civs() {
       <div className="tab-body empty-state">
         <span className="es-ico"><Icon name="crown" size={30} /></span>
         <b>Мир ещё безлюден</b>
-        <p>Выберите категорию «Расы» слева и посадите людей, эльфов, гномов или орков на землю — они основают поселения.</p>
+        <p>Выберите категорию «Расы» слева и призовите людей, эльфов, гномов или орков. Странники сами найдут место, соберут ресурсы и построят первую ратушу.</p>
         <button className="btn gold" onClick={() => { engine.setCategory('races'); engine.setTool('human'); }}>
           <Icon name="users" size={15} /> Призвать людей
         </button>

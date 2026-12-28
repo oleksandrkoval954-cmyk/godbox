@@ -358,7 +358,7 @@ button:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
   margin: 10px 10px 0; padding: 10px; border-radius: 13px; flex-shrink: 0;
   background: rgba(0, 0, 0, 0.26); border: 1px solid var(--line-strong);
   animation: popIn 0.28s cubic-bezier(0.2, 0.9, 0.3, 1.15) both;
-  max-height: 46%; overflow-y: auto;
+  max-height: 62%; overflow-y: auto;
 }
 .sc-head { display: flex; align-items: center; gap: 9px; }
 .sc-ico { display: flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: 10px; flex-shrink: 0; background: rgba(246, 196, 83, 0.14); }
@@ -376,6 +376,14 @@ button:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 .sc-row .v { font-weight: 700; color: #e3eaf6; text-align: right; }
 .sc-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
 .tag { font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 99px; background: rgba(95, 180, 255, 0.13); color: #a5d3ff; border: 1px solid rgba(95, 180, 255, 0.22); }
+.sc-sections { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.sc-sec { display: flex; flex-direction: column; gap: 3px; padding-top: 7px; border-top: 1px solid var(--line); }
+.sc-sec-title {
+  font-family: var(--font-display); font-weight: 700; font-size: 9.5px; letter-spacing: 0.08em;
+  text-transform: uppercase; color: #f6c453; opacity: 0.9; margin-bottom: 1px;
+}
+.sc-sec .sc-row { font-size: 11px; }
+.sc-sec .sc-row .v { font-weight: 600; }
 
 .rp-tabs { display: flex; gap: 4px; padding: 8px 10px 0; flex-shrink: 0; }
 .rp-tabs button {
@@ -557,6 +565,7 @@ button:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 }
 .bb-icon-btn:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
 .bb-icon-btn:active { transform: scale(0.93); }
+.bb-icon-btn.active { color: var(--gold); background: rgba(246, 196, 83, 0.14); border-color: rgba(246, 196, 83, 0.38); }
 
 /* ============================================================
    HOVER CHIP + TOASTS

@@ -1,6 +1,6 @@
 import {
-  BIOME_INFO, DAYS_PER_YEAR, RACES, SEA_LEVEL, SPECIES, SPECIES_ORDER, TICKS_PER_DAY, TICKS_PER_SECOND, TILES,
-  clamp, fmtNum, type AnimalId, type QualityId, type RaceId, type SpeciesId,
+  BIOME_INFO, DAYS_PER_YEAR, RACES, SEA_LEVEL, SEASON_NAMES, SPECIES, SPECIES_ORDER, TICKS_PER_DAY, TICKS_PER_SECOND, TILES,
+  clamp, fmtNum, seasonOf, type AnimalId, type QualityId, type RaceId, type SpeciesId,
 } from '../core/constants';
 import type {
   SelectionInfo, SelectionSection, SpeciesCount, Toast, ToolCategory, ToolDef, UiSnapshot, WorldParams,
@@ -9,10 +9,13 @@ import { Renderer } from '../render/Renderer';
 import { saveAutosave } from '../save/SaveSystem';
 import { CivSystem } from '../sim/CivSystem';
 import {
-  BUILDING_NAMES, CARRY, CARRY_KIND, CHILD_AGE, HOUSE_SPECS, HOUSE_VARIANT_NAMES, RES_NAMES, RACE_TRAITS,
-  cityLabel, houseCapacity, levelName, levelRequirements, resTotal,
+  BUILDING_NAMES, CARRY, CARRY_KIND, CHILD_AGE, CONSTRUCTION_STAGES, HOUSE_SPECS, HOUSE_VARIANT_NAMES, ORE_NAMES,
+  RES_KEYS, RES_NAMES, RACE_TRAITS, ROLE_SKILL_NAMES, TECHS, TRAIT_BY_ID,
+  buildingStage, cityLabel, houseCapacity, levelName, levelRequirements, resTotal, stageNameOf,
 } from '../sim/Civic';
+import { STAT_NAMES, ageStageName, skillLevel, traitName } from '../sim/Citizen';
 import { EntitySystem } from '../sim/EntitySystem';
+import { ShipSystem } from '../sim/ShipSystem';
 import { World } from '../world/World';
 import { generateWorld } from '../world/WorldGenerator';
 import { PhysicsSystem } from '../world/PhysicsSystem';
@@ -35,6 +38,8 @@ const ROLE_NAMES: Record<string, string> = {
   villager: 'Житель', farmer: 'Земледелец', woodcutter: 'Лесоруб', builder: 'Строитель',
   miner: 'Шахтёр', soldier: 'Воин', settler: 'Переселенец', hunter: 'Охотник',
   fisher: 'Рыбак', trader: 'Торговец', explorer: 'Исследователь',
+  miller: 'Мельник', baker: 'Пекарь', carpenter: 'Плотник', smith: 'Кузнец', smelter: 'Плавильщик',
+  sailor: 'Моряк', healer: 'Лекарь', teacher: 'Учитель',
 };
 const STATE_NAMES: Record<string, string> = {
   idle: 'Отдыхает', work: 'Работает', flee: 'Убегает', march: 'На марше', assault: 'Штурм',
@@ -47,7 +52,9 @@ const TASK_NAMES: Record<string, string> = {
   social: 'Общается с жителями', home: 'Отдыхает дома', deliver: 'Доставляет на склад',
   hunt: 'Охотится', fish: 'Рыбачит', trade: 'Торгует', explore: 'Разведывает земли',
   pickup: 'Забирает материалы со склада', haul: 'Несёт материалы на стройку', forage: 'Собирает припасы',
-  retreat: 'Отступает',
+  retreat: 'Отступает', mill: 'Мелит зерно', bake: 'Печёт хлеб', saw: 'Пилит доски', smelt: 'Плавит металл',
+  smith: 'Куёт инструменты', repair: 'Ремонтирует здание', sail: 'Строит корабль в порту', teach: 'Обучает детей',
+  heal: 'Лечит жителей',
 };
 
 type Sel =
@@ -55,6 +62,7 @@ type Sel =
   | { kind: 'city'; id: number }
   | { kind: 'tile'; x: number; y: number }
   | { kind: 'civ'; id: number }
+  | { kind: 'building'; cityId: number; buildingIndex: number }
   | null;
 
 export class GameEngine {
@@ -64,6 +72,7 @@ export class GameEngine {
   physics: PhysicsSystem;
   entities: EntitySystem;
   civs: CivSystem;
+  ships: ShipSystem;
   renderer: Renderer | null = null;
 
   quality: QualityId = 'high';
@@ -140,6 +149,7 @@ export class GameEngine {
     this.physics = new PhysicsSystem(this as GameEngine);
     this.entities = new EntitySystem(this as GameEngine);
     this.civs = new CivSystem(this as GameEngine);
+    this.ships = new ShipSystem(this as GameEngine);
     this.snapshot = this.buildSnapshot();
   }
 
@@ -221,6 +231,7 @@ export class GameEngine {
     this.physics.reset();
     this.entities.reset();
     this.civs.reset();
+    this.ships.reset();
     if (full.populate) {
       this.civs.foundStartingCivs();
       this.civs.populateAnimals();
@@ -262,6 +273,7 @@ export class GameEngine {
     this.weather.resetSnowEval();
     this.physics.reset();
     this.civs.rebuildMaps();
+    this.ships.rebuild();
     this.sel = null;
     this.selectedCivId = null;
     this.miniKey = '';
@@ -371,6 +383,7 @@ export class GameEngine {
     this.physics.update(w.tick);
     this.entities.update(w.tick);
     this.civs.update(w.tick);
+    this.ships.update(w.tick);
   }
 
   // ---------------- brush & tools ----------------
@@ -782,6 +795,26 @@ export class GameEngine {
         return;
       }
     }
+    // individual buildings (the townhall opens the settlement instead)
+    let bestB: { cityId: number; idx: number; d: number } | null = null;
+    for (const c of this.civs.cities) {
+      for (let i = 0; i < c.buildings.length; i++) {
+        const b = c.buildings[i];
+        if (b.type === 'townhall' || b.type === 'road') continue;
+        const d = Math.hypot(c.cx + 0.5 + b.ox - tx, c.cy + 0.5 + b.oz - ty);
+        const lim = b.built ? 0.72 : 0.88;
+        if (d < lim && (!bestB || d < bestB.d)) bestB = { cityId: c.id, idx: i, d };
+      }
+    }
+    if (bestB) {
+      const c = this.civs.getCity(bestB.cityId);
+      if (c) {
+        this.sel = { kind: 'building', cityId: c.id, buildingIndex: bestB.idx };
+        this.selectedCivId = c.civId;
+        this.publishNow();
+        return;
+      }
+    }
     let bestCityId = -1;
     let bestCityD = Infinity;
     // townhall is the central object: clicking near it always opens the settlement
@@ -923,6 +956,47 @@ export class GameEngine {
       if (e.kind === 'settler') tags.push('Переселенец');
       if (nomad) tags.push('Странник');
       if (!isChild && civ && ROLE_NAMES[e.role]) tags.push(ROLE_NAMES[e.role]);
+      if (e.goal) rows.push({ label: 'Цель', value: e.goal });
+      rows.push({ label: 'Этап жизни', value: ageStageName(e) });
+      const sections: SelectionSection[] = [];
+      if (e.stats) {
+        sections.push({
+          title: 'ХАРАКТЕРИСТИКИ',
+          rows: STAT_NAMES.map((s) => {
+            const v = e.stats ? e.stats[s.key] : 1;
+            return { label: s.name, value: v.toFixed(2), color: v >= 1.45 ? '#8fe08f' : v <= 0.85 ? '#ff9a8a' : undefined };
+          }),
+        });
+      }
+      if (e.traits && e.traits.length > 0) {
+        sections.push({
+          title: 'ЧЕРТЫ ХАРАКТЕРА',
+          rows: e.traits.map((id) => ({ label: traitName(id), value: TRAIT_BY_ID[id]?.desc || '' })),
+        });
+      }
+      if (e.skills) {
+        const sk = Object.entries(e.skills).filter(([, v]) => v > 0.5).sort((a, b) => b[1] - a[1]).slice(0, 6);
+        if (sk.length > 0) {
+          sections.push({
+            title: 'НАВЫКИ',
+            rows: sk.map(([k, v]) => ({
+              label: ROLE_SKILL_NAMES[k as keyof typeof ROLE_SKILL_NAMES] || k,
+              value: `ур. ${skillLevel(v)} · ${Math.floor(v)}/100`,
+            })),
+          });
+        }
+      }
+      const famRows: { label: string; value: string }[] = [];
+      if (e.parentNames && e.parentNames.length > 0) famRows.push({ label: 'Родители', value: e.parentNames.join(', ') });
+      if (e.spouseName) famRows.push({ label: 'Супруг(а)', value: e.spouseName });
+      if (e.childNames && e.childNames.length > 0) famRows.push({ label: 'Дети', value: e.childNames.join(', ') });
+      if (famRows.length > 0) sections.push({ title: 'СЕМЬЯ', rows: famRows });
+      if (e.life && e.life.length > 0) {
+        sections.push({
+          title: 'ИСТОРИЯ ЖИЗНИ',
+          rows: e.life.slice(-8).reverse().map((l) => ({ label: `День ${l.day + 1}`, value: l.text })),
+        });
+      }
       return {
         type: 'entity',
         entityId: e.id,
@@ -934,8 +1008,79 @@ export class GameEngine {
         color: civ?.color,
         icon: e.species,
         rows,
+        sections: sections.length > 0 ? sections : undefined,
         hp: { cur: Math.max(0, Math.round(e.hp)), max: Math.round(e.maxHp) },
         tags,
+      };
+    }
+    if (sel.kind === 'building') {
+      const c = this.civs.getCity(sel.cityId);
+      const b = c && sel.buildingIndex >= 0 ? c.buildings[sel.buildingIndex] : undefined;
+      if (!c || !b) {
+        this.sel = null;
+        return null;
+      }
+      const civ = this.civs.getCiv(c.civId);
+      const stage = buildingStage(b);
+      const variant = Math.max(0, Math.min(4, b.variant || 0));
+      const typeName = b.type === 'house' ? HOUSE_VARIANT_NAMES[variant] : BUILDING_NAMES[b.type];
+      const cond = Math.max(0, Math.min(100, b.condition ?? 100));
+      let workers = 0;
+      for (const o of this.entities.entities) {
+        if (o.alive && o.kind === 'villager' && o.cityId === c.id && o.jobIdx === sel.buildingIndex && o.state === 'work') workers++;
+      }
+      const rows: SelectionInfo['rows'] = [
+        { label: 'Тип', value: b.type === 'house' ? 'Жилой дом' : BUILDING_NAMES[b.type] },
+        { label: 'Поселение', value: cityLabel(c), color: civ?.color },
+        { label: 'Государство', value: civ ? civ.name : '—', color: civ?.color },
+        { label: 'Стадия', value: b.built ? 'Завершено (13/13)' : `${stageNameOf(stage)} (${stage + 1}/13)`, color: b.built ? '#8fe08f' : '#9ecbff' },
+        { label: 'Готовность', value: `${Math.floor(Math.min(1, Math.max(0, b.progress)) * 100)}%` },
+        { label: 'Состояние', value: `${Math.round(cond)}%`, color: cond < 55 ? '#ff8a8a' : cond < 80 ? '#f6c453' : '#8fe08f' },
+      ];
+      if (b.type === 'house') rows.push({ label: 'Стиль дома', value: `${variant + 1} из 5 · ${HOUSE_VARIANT_NAMES[variant]}` });
+      if (b.ore) rows.push({ label: 'Порода', value: ORE_NAMES[b.ore] });
+      if (b.type === 'mine') rows.push({ label: 'Запас руды', value: b.depleted ? 'выработан' : `${Math.floor(b.reserve ?? 0)} / ${Math.floor(b.maxReserve ?? 0)}`, color: b.depleted ? '#ff8a8a' : undefined });
+      rows.push({ label: 'Работники', value: `${workers}` });
+      const sections: SelectionSection[] = [];
+      const matRows = RES_KEYS
+        .filter((k) => (b.needs?.[k] || 0) > 0 || (b.got?.[k] || 0) > 0)
+        .map((k) => ({
+          label: RES_NAMES[k],
+          value: `${Math.floor((b.got?.[k] || 0) * 10) / 10} / ${Math.ceil((b.needs?.[k] || 0) * 10) / 10}`,
+          color: (b.got?.[k] || 0) >= (b.needs?.[k] || 0) - 0.01 ? '#8fe08f' : '#f6c453',
+        }));
+      if (matRows.length > 0) sections.push({ title: b.built ? 'МАТЕРИАЛЫ СТРОИТЕЛЬСТВА' : 'МАТЕРИАЛЫ', rows: matRows });
+      const buildRows: { label: string; value: string; color?: string }[] = [
+        { label: 'Этап', value: b.built ? 'Здание построено' : CONSTRUCTION_STAGES[stage] || stageNameOf(stage) },
+        { label: 'Прогресс', value: `${Math.floor(Math.min(1, Math.max(0, b.progress)) * 100)}%` },
+      ];
+      if (!b.built) {
+        for (let s = 0; s < CONSTRUCTION_STAGES.length; s++) {
+          buildRows.push({ label: `${s + 1}. ${CONSTRUCTION_STAGES[s]}`, value: s < stage ? 'готово' : s === stage ? 'сейчас' : '—', color: s < stage ? '#8fe08f' : s === stage ? '#9ecbff' : undefined });
+        }
+      }
+      sections.push({ title: 'СТРОИТЕЛЬСТВО', rows: buildRows });
+      if (b.log && b.log.length > 0) {
+        sections.push({
+          title: 'ИСТОРИЯ ЗДАНИЯ',
+          rows: b.log.slice(-6).reverse().map((l) => ({ label: `День ${l.day + 1}`, value: l.text })),
+        });
+      }
+      return {
+        type: 'building',
+        cityId: c.id,
+        buildingIndex: sel.buildingIndex,
+        civId: c.civId,
+        x: c.cx + 0.5 + b.ox,
+        y: c.cy + 0.5 + b.oz,
+        title: typeName,
+        subtitle: `${cityLabel(c)}${civ ? ' · ' + civ.name : ''}${b.built ? '' : ' · строится'}`,
+        color: civ?.color,
+        icon: 'world',
+        rows,
+        sections,
+        hp: { cur: Math.round(cond), max: 100 },
+        tags: b.built ? [] : ['Стройка'],
       };
     }
     if (sel.kind === 'city') {
@@ -966,6 +1111,7 @@ export class GameEngine {
         rows: [
           { label: 'Название', value: name },
           { label: 'Раса', value: civ ? `${RACES[civ.race].name} · ${RACE_TRAITS[civ.race].label}` : '—' },
+          { label: 'Сезон', value: SEASON_NAMES[seasonOf(this.world.day)] },
           { label: 'Уровень', value: `${c.level} · ${lvlName}` },
           { label: 'Возраст', value: `${ageDays} дн.` },
           { label: 'Государство', value: civ ? civ.name : '—', color: civ?.color },
@@ -998,6 +1144,11 @@ export class GameEngine {
           { label: 'Железо', value: `${Math.floor(res.iron)}` },
           { label: 'Уголь', value: `${Math.floor(res.coal)}` },
           { label: 'Золото', value: `${Math.floor(res.gold)}` },
+          { label: 'Доски', value: `${Math.floor(res.planks)} / ${c.stockCap}` },
+          { label: 'Зерно', value: `${Math.floor(res.grain)} / ${c.stockCap}` },
+          { label: 'Мука', value: `${Math.floor(res.flour)} / ${c.stockCap}` },
+          { label: 'Металл', value: `${Math.floor(res.metal)} / ${c.stockCap}` },
+          { label: 'Инструменты', value: `${Math.floor(res.tools)} / ${c.stockCap}` },
           { label: 'Производство', value: `+${c.foodRate.toFixed(1)} еды`, color: '#8fe08f' },
           { label: 'Потребление', value: `−${c.eatRate.toFixed(1)} еды`, color: c.eatRate > c.foodRate ? '#ff8a8a' : undefined },
           { label: 'Баланс', value: `${net >= 0 ? '+' : ''}${net.toFixed(1)}`, color: net >= 0 ? '#8fe08f' : '#ff8a8a' },
@@ -1013,6 +1164,10 @@ export class GameEngine {
           { label: 'Дома', value: `${c.stats.houses}` },
           { label: 'Рудники', value: `${c.stats.mines}` },
           { label: 'Фермы', value: `${c.stats.farms}` },
+          { label: 'Мельницы', value: `${c.stats.mills}` },
+          { label: 'Пекарни', value: `${c.stats.bakeries}` },
+          { label: 'Плавильни', value: `${c.stats.smelters}` },
+          { label: 'Корабли', value: `${this.ships.countFor(c.id)}` },
           { label: 'Расширение', value: `С ${c.frontier.n} · В ${c.frontier.e} · Ю ${c.frontier.s} · З ${c.frontier.w}` },
         ],
       };
@@ -1029,7 +1184,7 @@ export class GameEngine {
         const label = b.type === 'house' ? HOUSE_VARIANT_NAMES[Math.max(0, Math.min(4, b.variant || 0))] : BUILDING_NAMES[b.type];
         devRows.push({
           label: `Стройка: ${label}`,
-          value: `${Math.floor(gotSum)} / ${Math.floor(needSum)} мат. · ${Math.floor(Math.min(1, b.progress) * 100)}%`,
+          value: `${stageNameOf(buildingStage(b))} · ${Math.floor(gotSum)} / ${Math.floor(needSum)} мат. · ${Math.floor(Math.min(1, b.progress) * 100)}%`,
           color: gotSum < needSum ? '#f6c453' : '#9ecbff',
         });
       }
@@ -1079,6 +1234,19 @@ export class GameEngine {
         if (civ.rel[k].state === 'war') wars++;
         if (civ.rel[k].state === 'alliance') allies++;
       }
+      const techList = civ.techs || [];
+      const sections: SelectionSection[] = [];
+      if (techList.length > 0) {
+        sections.push({
+          title: 'ТЕХНОЛОГИИ',
+          rows: techList.map((id) => {
+            const t = TECHS.find((x) => x.id === id);
+            if (t) return { label: t.name, value: t.desc };
+            if (id === 'construction') return { label: 'Строительство', value: 'Базовые навыки: дома, ратуша, склады.' };
+            return { label: id, value: '' };
+          }),
+        });
+      }
       return {
         type: 'civ',
         civId: civ.id,
@@ -1093,10 +1261,12 @@ export class GameEngine {
           { label: 'Городов', value: `${civ.cities.length}` },
           { label: 'Войск', value: `${civ.soldiers}` },
           { label: 'Казна', value: `${Math.round(civ.gold)} зл.` },
-          { label: 'Технологии', value: `${civ.tech}` },
+          { label: 'Корабли', value: `${this.ships.countForCiv(civ.id)}` },
+          { label: 'Технологии', value: `${techList.length}` },
           { label: 'Войны', value: wars > 0 ? `${wars}` : 'нет', color: wars > 0 ? '#ff8a8a' : undefined },
           { label: 'Союзы', value: allies > 0 ? `${allies}` : 'нет' },
         ],
+        sections: sections.length > 0 ? sections : undefined,
       };
     }
     // tile
@@ -1364,6 +1534,7 @@ export class GameEngine {
       day: w.day,
       hour: w.hour,
       year: Math.floor(w.day / DAYS_PER_YEAR) + 1,
+      season: SEASON_NAMES[seasonOf(w.day)],
       timeOfDay: w.timeOfDay,
       speed: this.speed,
       paused: this.paused,

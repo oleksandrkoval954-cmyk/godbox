@@ -6,17 +6,33 @@ import { BUILDING_MODELS } from './models';
 
 const TYPES: BuildingType[] = [
   'townhall', 'house', 'temple', 'tower', 'barracks', 'farm', 'mine', 'dock',
-  'warehouse', 'sawmill', 'workshop', 'forge', 'market', 'road',
+  'warehouse', 'sawmill', 'workshop', 'forge', 'market', 'road', 'mill', 'bakery', 'smelter',
 ];
 const CAP: Record<BuildingType, number> = {
   townhall: 70, house: 680, temple: 150, tower: 320, barracks: 300, farm: 300, mine: 240, dock: 180,
   warehouse: 220, sawmill: 180, workshop: 180, forge: 160, market: 140, road: 2400,
+  mill: 140, bakery: 140, smelter: 130,
 };
 const BASE_SCALE: Record<BuildingType, number> = {
   townhall: 1.08, house: 1.0, temple: 1.02, tower: 1.0, barracks: 1.0, farm: 1.0, mine: 1.0, dock: 1.0,
   warehouse: 1.04, sawmill: 1.0, workshop: 1.0, forge: 1.0, market: 1.0, road: 1.0,
+  mill: 1.06, bakery: 1.0, smelter: 1.04,
 };
 const HOUSE_VARIANT_SCALE = [0.84, 0.96, 1.04, 1.15, 1.26];
+
+/** silhouette changes during construction: plot → foundation → frame → walls/roof */
+function stageWidth(p: number, built: boolean): number {
+  if (built) return 1;
+  if (p < 0.18) return 1.02;
+  if (p < 0.42) return 0.9;
+  return 0.97;
+}
+function stageHeight(p: number, built: boolean): number {
+  if (built) return 1;
+  if (p < 0.18) return 0.45;
+  if (p < 0.42) return 0.72;
+  return 0.9;
+}
 
 export class BuildingRenderer {
   group = new THREE.Group();
@@ -117,24 +133,31 @@ export class BuildingRenderer {
         const ease = 1 - Math.pow(1 - p, 2.2);
         const seedS = 0.9 + b.seed * 0.2;
         const variant = t === 'house' ? Math.max(0, Math.min(4, b.variant || 0)) : 0;
-        const s = BASE_SCALE[t] * raceScale * (t === 'house' ? seedS * HOUSE_VARIANT_SCALE[variant] : 1) * (0.28 + 0.72 * ease);
+        const s = BASE_SCALE[t] * raceScale * (t === 'house' ? seedS * HOUSE_VARIANT_SCALE[variant] : 1) * (0.28 + 0.72 * ease) * (t === 'road' ? 1 : stageWidth(p, b.built));
         const swing = !b.built ? Math.sin(p * 9.4) * 0.035 * (1 - p) : 0;
         const rot = b.rot + (b.seed - 0.5) * 0.5 + swing;
         vPos.set(wx, wy + (t === 'road' ? 0.015 : 0), wz);
         eul.set(0, rot, 0);
         q.setFromEuler(eul);
-        vScale.set(s, s * (t === 'farm' || t === 'road' ? 1 : (0.55 + 0.45 * ease) * raceY), s);
+        vScale.set(s, s * (t === 'farm' || t === 'road' ? 1 : (0.55 + 0.45 * ease) * raceY * stageHeight(p, b.built)), s);
         m4.compose(vPos, q, vScale);
         const idx = counts[t]++;
         mesh.setMatrixAt(idx, m4);
         // race and material tint for the base mesh
-        const stone = t === 'house' ? variant >= 2 : (t === 'forge' || t === 'tower' || t === 'mine' || t === 'temple');
+        const stone = t === 'house' ? variant >= 2 : (t === 'forge' || t === 'tower' || t === 'mine' || t === 'temple' || t === 'smelter' || t === 'mill' || t === 'bakery');
         let br = 0.94 + 0.05 * rt[0];
         let bg = 0.94 + 0.05 * rt[1];
         let bb = 0.94 + 0.05 * rt[2];
         if (stone) { br *= 0.9; bg *= 0.9; bb *= 0.92; }
         if (t === 'mine' && b.depleted) { br *= 0.6; bg *= 0.6; bb *= 0.6; }
         if (t === 'townhall' && city.official) { br *= 1.05; bg *= 1.05; bb *= 1.05; }
+        if (b.built && t !== 'road') {
+          const cond = Math.max(10, Math.min(100, b.condition ?? 100));
+          if (cond < 62) {
+            const k = 0.72 + 0.28 * (cond / 62);
+            br *= k; bg *= k * 0.97; bb *= k * 0.93;
+          }
+        }
         mesh.setColorAt(idx, this.colTmp.setRGB(br, bg, bb));
         const cm = this.cloth[t];
         if (cm) {

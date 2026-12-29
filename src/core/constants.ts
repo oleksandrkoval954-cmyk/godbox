@@ -10,6 +10,15 @@ export const TICKS_PER_SECOND = 20;
 export const TICKS_PER_DAY = 480;
 export const DAYS_PER_YEAR = 120;
 
+export const SEASON_LEN = DAYS_PER_YEAR / 4;
+export const SEASON_NAMES = ['Весна', 'Лето', 'Осень', 'Зима'];
+/** farm yield multiplier by season: spring, summer, autumn, winter */
+export const SEASON_FARM = [1.0, 1.18, 1.05, 0.5];
+export const SEASON_FISH = [1.0, 1.12, 1.0, 0.72];
+export function seasonOf(day: number): number {
+  return Math.floor((((day % DAYS_PER_YEAR) + DAYS_PER_YEAR) % DAYS_PER_YEAR) / SEASON_LEN) % 4;
+}
+
 export enum Biome {
   DeepOcean = 0,
   Ocean = 1,

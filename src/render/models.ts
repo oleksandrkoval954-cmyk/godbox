@@ -613,6 +613,71 @@ function buildRoad(): BuildingModel {
   return { base: merge(b) };
 }
 
+function buildMill(): BuildingModel {
+  const b: THREE.BufferGeometry[] = [];
+  const c: THREE.BufferGeometry[] = [];
+  b.push(place(cyl(0.42, 0.48, 0.1, 10, '#8b8578'), 0, 0.05, 0));
+  b.push(place(cyl(0.26, 0.34, 0.86, 9, '#b3ab9c'), 0, 0.52, 0, 0, 0, 0, 1, 1, 1));
+  b.push(place(cyl(0.3, 0.3, 0.08, 9, '#8f897c'), 0, 0.96, 0));
+  b.push(place(box(0.16, 0.26, 0.05, '#5a3d25'), 0, 0.22, 0.33));
+  b.push(place(box(0.1, 0.12, 0.04, '#7fa6bd'), 0, 0.62, 0.29));
+  // windmill hub + blades (cloth tinted by settlement color)
+  b.push(place(cyl(0.06, 0.06, 0.14, 6, '#6e4f33'), 0, 1.08, 0.26, Math.PI / 2, 0, 0));
+  for (let k = 0; k < 4; k++) {
+    const a = (k / 4) * Math.PI * 2 + Math.PI / 4;
+    c.push(place(box(0.08, 0.78, 0.03, '#ffffff'), Math.sin(a) * 0.36, 1.08 + Math.cos(a) * 0.36, 0.32, 0, 0, -a));
+    c.push(place(box(0.12, 0.5, 0.02, '#f1e6cf'), Math.sin(a) * 0.5, 1.08 + Math.cos(a) * 0.5, 0.35, 0, 0, -a));
+  }
+  c.push(place(cone(0.34, 0.34, 8, '#ffffff'), 0, 1.18, 0));
+  // flour sacks by the door
+  b.push(place(ico(0.1, '#e6dbc2', 0), 0.3, 0.13, 0.3, 0, 0, 0, 1, 0.9, 1));
+  b.push(place(ico(0.08, '#d9cdb2', 0), 0.4, 0.11, 0.2));
+  return { base: merge(b), cloth: merge(c) };
+}
+
+function buildBakery(): BuildingModel {
+  const b: THREE.BufferGeometry[] = [];
+  const c: THREE.BufferGeometry[] = [];
+  b.push(place(box(0.86, 0.08, 0.72, '#8d8778'), 0, 0.04, 0));
+  b.push(place(box(0.58, 0.4, 0.5, '#d9c49e'), 0, 0.28, -0.02));
+  // stone oven with glowing mouth
+  b.push(place(ico(0.3, '#9a9387', 1), 0.0, 0.5, 0.14, 0, 0, 0, 1, 0.85, 0.8));
+  b.push(place(box(0.2, 0.16, 0.05, '#ff9a3a'), 0.0, 0.46, 0.36));
+  b.push(place(box(0.1, 0.09, 0.06, '#ffd36a'), 0.0, 0.45, 0.37));
+  // chimney
+  b.push(place(box(0.13, 0.5, 0.13, '#8a6a5a'), -0.2, 0.82, -0.12));
+  // bread display
+  b.push(place(box(0.3, 0.05, 0.16, '#9a7a4f'), 0.28, 0.26, 0.3));
+  for (let k = 0; k < 3; k++) b.push(place(ico(0.055, '#d99a4e', 0), 0.2 + k * 0.08, 0.31, 0.3, 0, 0, 0, 1.2, 0.8, 0.8));
+  b.push(place(box(0.16, 0.24, 0.05, '#6b4426'), -0.2, 0.2, 0.24));
+  c.push(place(cone(0.52, 0.34, 4, '#ffffff'), -0.02, 0.66, 0, 0, Math.PI / 4, 0, 1.05, 1, 0.9));
+  return { base: merge(b), cloth: merge(c) };
+}
+
+function buildSmelter(): BuildingModel {
+  const b: THREE.BufferGeometry[] = [];
+  const c: THREE.BufferGeometry[] = [];
+  b.push(place(box(0.9, 0.09, 0.76, '#6a6560'), 0, 0.045, 0));
+  // massive furnace body
+  b.push(place(box(0.56, 0.68, 0.52, '#77726b'), -0.06, 0.42, -0.04));
+  b.push(place(box(0.6, 0.1, 0.56, '#86817a'), -0.06, 0.78, -0.04));
+  // two glowing fire mouths
+  b.push(place(box(0.22, 0.2, 0.04, '#ff6a22'), -0.06, 0.4, 0.23));
+  b.push(place(box(0.12, 0.12, 0.05, '#ffd36a'), -0.06, 0.38, 0.24));
+  // twin chimneys
+  b.push(place(box(0.16, 0.72, 0.16, '#6e6a63'), -0.2, 1.12, -0.14));
+  b.push(place(box(0.2, 0.06, 0.2, '#57534e'), -0.2, 1.5, -0.14));
+  b.push(place(box(0.13, 0.5, 0.13, '#6e6a63'), 0.08, 1.02, -0.14));
+  // molten metal channel + ingots
+  b.push(place(box(0.08, 0.04, 0.22, '#ffb347'), -0.06, 0.14, 0.3));
+  for (let k = 0; k < 3; k++) b.push(place(box(0.1, 0.045, 0.06, '#b8c2cc'), 0.24 + (k % 2) * 0.1, 0.11 + k * 0.04, 0.24 + (k % 2) * 0.06));
+  // ore pile
+  b.push(place(dode(0.13, '#6d5548'), 0.3, 0.14, -0.24, 0.4, 0.2, 0, 1, 0.7, 1));
+  b.push(place(dode(0.09, '#b36b3e'), 0.38, 0.1, -0.12));
+  c.push(place(cone(0.4, 0.2, 4, '#ffffff'), -0.06, 0.86, -0.04, 0, Math.PI / 4, 0, 1, 1, 0.85));
+  return { base: merge(b), cloth: merge(c) };
+}
+
 export const BUILDING_MODELS: Record<BuildingType, BuildingModel> = {
   townhall: buildTownhall(),
   house: buildHouse(),
@@ -628,7 +693,135 @@ export const BUILDING_MODELS: Record<BuildingType, BuildingModel> = {
   forge: buildForge(),
   market: buildMarket(),
   road: buildRoad(),
+  mill: buildMill(),
+  bakery: buildBakery(),
+  smelter: buildSmelter(),
 };
+
+// ============================================================
+// RESIDENT ACCESSORIES: hats, tools, anchors
+// ============================================================
+export interface RaceAnchor {
+  headY: number;
+  headR: number;
+  headZ: number;
+  armX: number;
+  handY: number;
+  toolScale: number;
+}
+
+export const RACE_ANCHOR: Record<RaceId, RaceAnchor> = {
+  human: { headY: 1.09, headR: 0.155, headZ: 0, armX: 0.265, handY: 0.32, toolScale: 1 },
+  elf: { headY: 1.19, headR: 0.15, headZ: 0, armX: 0.24, handY: 0.39, toolScale: 1.02 },
+  dwarf: { headY: 0.96, headR: 0.17, headZ: 0.01, armX: 0.305, handY: 0.17, toolScale: 0.86 },
+  orc: { headY: 1.11, headR: 0.15, headZ: 0.02, armX: 0.31, handY: 0.34, toolScale: 1.08 },
+};
+
+/** hats are modelled around a head-sized origin; instance matrix positions them on the race head */
+export const HAT_MODELS: Record<number, THREE.BufferGeometry> = {
+  1: (() => {
+    // straw hat
+    const p: THREE.BufferGeometry[] = [];
+    p.push(place(cyl(0.31, 0.33, 0.035, 10, '#e3c064'), 0, 0.06, 0));
+    p.push(place(cone(0.17, 0.17, 9, '#d8b455'), 0, 0.16, 0));
+    p.push(place(cyl(0.175, 0.175, 0.035, 9, '#8a5f35'), 0, 0.085, 0));
+    return merge(p);
+  })(),
+  2: (() => {
+    // cloth cap / hood
+    const p: THREE.BufferGeometry[] = [];
+    p.push(place(ico(0.2, '#b98a5a', 1), 0, 0.07, -0.02, 0, 0, 0, 1, 0.85, 1.02));
+    p.push(place(cyl(0.215, 0.215, 0.045, 9, '#8a6a45'), 0, 0.02, -0.01, 0.1, 0, 0));
+    return merge(p);
+  })(),
+  3: (() => {
+    // miner / worker helmet with lamp
+    const p: THREE.BufferGeometry[] = [];
+    p.push(place(ico(0.205, '#9aa2ad', 1), 0, 0.08, 0, 0, 0, 0, 1, 0.82, 1.02));
+    p.push(place(cyl(0.225, 0.235, 0.045, 10, '#7d8590'), 0, 0.02, 0));
+    p.push(place(box(0.075, 0.07, 0.05, '#3d424a'), 0, 0.1, 0.19));
+    p.push(place(box(0.05, 0.045, 0.03, '#ffe08a'), 0, 0.1, 0.215));
+    return merge(p);
+  })(),
+};
+
+export type ToolKind = 'axe' | 'pick' | 'hammer' | 'hoe' | 'sword' | 'rod';
+
+/** tools are modelled around the right-hand grip origin */
+export const TOOL_MODELS: Record<ToolKind, THREE.BufferGeometry> = {
+  axe: (() => {
+    const p: THREE.BufferGeometry[] = [];
+    p.push(place(cyl(0.02, 0.024, 0.44, 5, '#6b4a2f'), 0, 0.12, 0));
+    p.push(place(box(0.04, 0.13, 0.16, '#c8ced6'), 0, 0.33, 0.05));
+    p.push(place(box(0.045, 0.14, 0.03, '#e6ebf0'), 0, 0.33, 0.135));
+    return merge(p);
+  })(),
+  pick: (() => {
+    const p: THREE.BufferGeometry[] = [];
+    p.push(place(cyl(0.02, 0.024, 0.46, 5, '#6b4a2f'), 0, 0.13, 0));
+    p.push(place(box(0.05, 0.06, 0.36, '#9aa2ad'), 0, 0.35, 0));
+    p.push(place(cone(0.03, 0.12, 4, '#c8ced6'), 0, 0.35, 0.22, Math.PI / 2, 0, 0));
+    p.push(place(cone(0.03, 0.12, 4, '#c8ced6'), 0, 0.35, -0.22, -Math.PI / 2, 0, 0));
+    return merge(p);
+  })(),
+  hammer: (() => {
+    const p: THREE.BufferGeometry[] = [];
+    p.push(place(cyl(0.02, 0.024, 0.4, 5, '#6b4a2f'), 0, 0.11, 0));
+    p.push(place(box(0.09, 0.09, 0.17, '#8a9099'), 0, 0.32, 0.02));
+    p.push(place(box(0.095, 0.095, 0.03, '#c8ced6'), 0, 0.32, 0.105));
+    return merge(p);
+  })(),
+  hoe: (() => {
+    const p: THREE.BufferGeometry[] = [];
+    p.push(place(cyl(0.018, 0.022, 0.46, 5, '#6b4a2f'), 0, 0.13, 0));
+    p.push(place(box(0.13, 0.035, 0.12, '#9aa2ad'), 0, 0.34, 0.055, 0.45, 0, 0));
+    return merge(p);
+  })(),
+  sword: (() => {
+    const p: THREE.BufferGeometry[] = [];
+    p.push(place(cyl(0.018, 0.02, 0.14, 5, '#4a3423'), 0, 0.02, 0));
+    p.push(place(box(0.14, 0.03, 0.045, '#c9a24a'), 0, 0.1, 0));
+    p.push(place(box(0.04, 0.4, 0.02, '#d7dde3'), 0, 0.31, 0));
+    p.push(place(cone(0.028, 0.07, 4, '#eef3f7'), 0, 0.545, 0));
+    return merge(p);
+  })(),
+  rod: (() => {
+    const p: THREE.BufferGeometry[] = [];
+    p.push(place(cyl(0.014, 0.02, 0.52, 5, '#7a5a35'), 0, 0.16, 0.14, 0.9, 0, 0));
+    p.push(place(cyl(0.008, 0.01, 0.5, 4, '#8a6a45'), 0, 0.4, 0.33, 1.1, 0, 0));
+    p.push(place(box(0.02, 0.32, 0.02, '#e8e8e8'), 0, 0.36, 0.62, 0, 0, 0));
+    return merge(p);
+  })(),
+};
+
+// ============================================================
+// SHIPS (facing +Z)
+// ============================================================
+export const SHIP_MODEL: BuildingModel = (() => {
+  const b: THREE.BufferGeometry[] = [];
+  const c: THREE.BufferGeometry[] = [];
+  // hull
+  b.push(place(box(0.42, 0.18, 0.9, '#7a5433'), 0, 0.12, 0));
+  b.push(place(cone(0.3, 0.42, 4, '#6b4a2f'), 0, 0.12, 0.56, Math.PI / 2, Math.PI / 4, 0, 1, 1, 0.6));
+  b.push(place(cone(0.3, 0.34, 4, '#6b4a2f'), 0, 0.12, -0.56, -Math.PI / 2, Math.PI / 4, 0, 1, 1, 0.6));
+  b.push(place(box(0.48, 0.06, 0.86, '#8a623c'), 0, 0.22, 0));
+  // deck structures
+  b.push(place(box(0.22, 0.14, 0.24, '#a07a4c'), 0, 0.3, -0.3));
+  b.push(place(box(0.14, 0.08, 0.14, '#5a3d25'), 0, 0.28, 0.32));
+  // mast
+  b.push(place(cyl(0.03, 0.04, 0.95, 6, '#5a4029'), 0, 0.68, 0.05));
+  // oars
+  for (const s of [-1, 1]) {
+    b.push(place(cyl(0.014, 0.016, 0.42, 4, '#6b4a2f'), s * 0.32, 0.14, -0.05, 0, 0, s * 1.15));
+  }
+  // sail + pennant (cloth tinted by civ color)
+  c.push(place(box(0.5, 0.46, 0.03, '#ffffff'), 0, 0.78, 0.06));
+  c.push(place(box(0.56, 0.045, 0.045, '#e8dcc0'), 0, 1.02, 0.06));
+  c.push(place(box(0.2, 0.1, 0.02, '#ffffff'), 0.11, 1.18, 0.05));
+  // small jib sail
+  c.push(place(box(0.22, 0.26, 0.025, '#f1e6cf'), 0, 0.62, 0.32));
+  return { base: merge(b), cloth: merge(c) };
+})();
 
 // ============================================================
 // VEGETATION

@@ -3,9 +3,13 @@ import {
   ANIMAL_ORDER, RACE_ORDER,
   type AnimalId, type RaceId, type SpeciesId,
 } from '../core/constants';
-import type { Entity } from '../core/types';
+import type { Entity, Role } from '../core/types';
 import type { GameEngine } from '../engine/GameEngine';
-import { ANIMAL_MODELS, RACE_MODELS } from './models';
+import { CHILD_AGE } from '../sim/Civic';
+import { hash01 } from '../sim/Citizen';
+import {
+  ANIMAL_MODELS, HAT_MODELS, RACE_ANCHOR, RACE_MODELS, TOOL_MODELS, type ToolKind,
+} from './models';
 
 interface Pool {
   mesh: THREE.InstancedMesh;
@@ -15,6 +19,63 @@ interface Pool {
 }
 
 const BUCKET_KEYS: SpeciesId[] = [...RACE_ORDER, ...ANIMAL_ORDER];
+const TOOL_KINDS: ToolKind[] = ['axe', 'pick', 'hammer', 'hoe', 'sword', 'rod'];
+const HAT_KEYS = [1, 2, 3];
+
+/** profession clothing tint mixed with the settlement color */
+const CLOTH_TINT: Partial<Record<Role, [number, number, number]>> = {
+  farmer: [0.86, 0.72, 0.36],
+  woodcutter: [0.56, 0.42, 0.26],
+  builder: [0.72, 0.52, 0.3],
+  miner: [0.46, 0.47, 0.52],
+  smith: [0.5, 0.36, 0.3],
+  smelter: [0.58, 0.36, 0.3],
+  miller: [0.9, 0.86, 0.72],
+  baker: [0.95, 0.86, 0.66],
+  carpenter: [0.66, 0.5, 0.32],
+  fisher: [0.3, 0.55, 0.75],
+  sailor: [0.25, 0.4, 0.72],
+  hunter: [0.36, 0.5, 0.3],
+  trader: [0.66, 0.4, 0.72],
+  explorer: [0.5, 0.55, 0.36],
+  healer: [0.86, 0.9, 0.9],
+  teacher: [0.4, 0.45, 0.66],
+};
+
+function hatFor(e: Entity): number {
+  if (e.kind === 'soldier' || e.age < CHILD_AGE) return 0;
+  const h = hash01(e.id, 71);
+  switch (e.role) {
+    case 'farmer': return 1;
+    case 'miner': case 'smelter': return 3;
+    case 'builder': return 2;
+    case 'woodcutter': return h < 0.7 ? 2 : 0;
+    case 'fisher': case 'sailor': return h < 0.8 ? 1 : 2;
+    case 'hunter': case 'explorer': return h < 0.75 ? 2 : 0;
+    case 'carpenter': case 'smith': return h < 0.4 ? 2 : 0;
+    case 'trader': return h < 0.5 ? 2 : 1;
+    case 'healer': case 'teacher': return h < 0.6 ? 2 : 0;
+    case 'miller': case 'baker': return h < 0.7 ? 1 : 0;
+    default: return h < 0.3 ? (h < 0.12 ? 1 : 2) : 0;
+  }
+}
+
+function toolFor(e: Entity): ToolKind | '' {
+  if (e.kind === 'soldier' || e.age < CHILD_AGE || e.carry !== 0) return '';
+  switch (e.role) {
+    case 'woodcutter': return 'axe';
+    case 'miner': return 'pick';
+    case 'builder': case 'carpenter': case 'smith': case 'smelter': return 'hammer';
+    case 'farmer': return 'hoe';
+    case 'fisher': return 'rod';
+    case 'hunter': return 'sword';
+    default: return '';
+  }
+}
+
+function clampC(v: number): number {
+  return v > 1.45 ? 1.45 : v;
+}
 
 export class EntityRenderer {
   group = new THREE.Group();
@@ -22,6 +83,14 @@ export class EntityRenderer {
   private matCloth: THREE.MeshStandardMaterial;
   private animalPools: Partial<Record<AnimalId, Pool>> = {};
   private racePools: Partial<Record<RaceId, { wb: Pool; wc: Pool; sb: Pool; sc: Pool }>> = {};
+  private hatPools: Record<number, Pool> = {};
+  private toolPools: Partial<Record<ToolKind, Pool>> = {};
+  private hatLocalM: Partial<Record<RaceId, THREE.Matrix4>> = {};
+  private toolLocalM: Partial<Record<RaceId, THREE.Matrix4>> = {};
+  private m4b = new THREE.Matrix4();
+  private locPos = new THREE.Vector3();
+  private locQuat = new THREE.Quaternion();
+  private locScale = new THREE.Vector3();
   private buckets: Record<string, Entity[]> = {};
   private colorCache = new Map<number, THREE.Color>();
   private m4 = new THREE.Matrix4();
@@ -47,6 +116,22 @@ export class EntityRenderer {
         sb: this.makePool(m.soldierBase, this.matBase, 140),
         sc: this.makePool(m.soldierCloth, this.matCloth, 140),
       };
+    }
+    for (const k of HAT_KEYS) this.hatPools[k] = this.makePool(HAT_MODELS[k], this.matBase, 180);
+    for (const k of TOOL_KINDS) this.toolPools[k] = this.makePool(TOOL_MODELS[k], this.matBase, 160);
+    for (const r of RACE_ORDER) {
+      const a = RACE_ANCHOR[r];
+      const hk = a.headR / 0.155;
+      this.hatLocalM[r] = new THREE.Matrix4().compose(
+        new THREE.Vector3(0, a.headY + a.headR * 0.52, a.headZ),
+        new THREE.Quaternion(),
+        new THREE.Vector3(hk, hk, hk),
+      );
+      this.toolLocalM[r] = new THREE.Matrix4().compose(
+        new THREE.Vector3(a.armX - 0.265, a.handY - 0.32, 0.07),
+        new THREE.Quaternion(),
+        new THREE.Vector3(a.toolScale, a.toolScale, a.toolScale),
+      );
     }
   }
 
@@ -91,6 +176,8 @@ export class EntityRenderer {
       p.sb.mesh.castShadow = on;
       p.sc.mesh.castShadow = on;
     }
+    for (const k of HAT_KEYS) this.hatPools[k].mesh.castShadow = on;
+    for (const k of TOOL_KINDS) this.toolPools[k]!.mesh.castShadow = on;
   }
 
   private civColor(civId: number): THREE.Color | null {
@@ -142,7 +229,13 @@ export class EntityRenderer {
     this.vPos.set(wx, wy + bob, wz);
     this.eul.set(pitch, e.dir, roll);
     this.q.setFromEuler(this.eul);
-    this.vScale.set(s, s, s);
+    let sx = s;
+    let sz = s;
+    if (e.kind !== 'animal') {
+      sx = s * (0.94 + hash01(e.id, 11) * 0.14);
+      sz = s * (0.95 + hash01(e.id, 12) * 0.12);
+    }
+    this.vScale.set(sx, s, sz);
     out.compose(this.vPos, this.q, this.vScale);
   }
 
@@ -177,9 +270,27 @@ export class EntityRenderer {
     }
 
     // ---- races ----
+    const hatCount: Record<number, number> = { 1: 0, 2: 0, 3: 0 };
+    const toolCount: Partial<Record<ToolKind, number>> = {};
+    for (const k of TOOL_KINDS) toolCount[k] = 0;
+    const hatNeed: Record<number, number> = { 1: 0, 2: 0, 3: 0 };
+    const toolNeed: Partial<Record<ToolKind, number>> = {};
+    for (const r of RACE_ORDER) {
+      for (const e of this.buckets[r]) {
+        if (e.kind === 'soldier') continue;
+        const hat = hatFor(e);
+        if (hat) hatNeed[hat]++;
+        const tool = toolFor(e);
+        if (tool) toolNeed[tool] = (toolNeed[tool] || 0) + 1;
+      }
+    }
+    for (const k of HAT_KEYS) this.ensure(this.hatPools[k], hatNeed[k]);
+    for (const k of TOOL_KINDS) this.ensure(this.toolPools[k]!, toolNeed[k] || 0);
     for (const r of RACE_ORDER) {
       const list = this.buckets[r];
       const pools = this.racePools[r]!;
+      const hatLocal = this.hatLocalM[r]!;
+      const toolLocal = this.toolLocalM[r]!;
       let nw = 0;
       let ns = 0;
       for (let i = 0; i < list.length; i++) {
@@ -209,10 +320,40 @@ export class EntityRenderer {
           pools.wb.mesh.setMatrixAt(wi, m4);
           pools.wb.mesh.setColorAt(wi, col);
           pools.wc.mesh.setMatrixAt(wi, m4);
-          if (ccol) col.setRGB(ccol.r * (0.8 + e.shade * 0.32), ccol.g * (0.8 + e.shade * 0.32), ccol.b * (0.8 + e.shade * 0.32));
-          else col.setRGB(0.6, 0.55, 0.5);
+          const pt = CLOTH_TINT[e.role] || [1, 1, 1];
+          if (ccol) {
+            const k2 = 0.74 + e.shade * 0.3;
+            col.setRGB(
+              clampC((ccol.r * 0.52 + pt[0] * 0.62) * k2),
+              clampC((ccol.g * 0.52 + pt[1] * 0.62) * k2),
+              clampC((ccol.b * 0.52 + pt[2] * 0.62) * k2),
+            );
+          } else {
+            const k2 = 0.85 + e.shade * 0.25;
+            col.setRGB(pt[0] * k2, pt[1] * k2, pt[2] * k2);
+          }
           pools.wc.mesh.setColorAt(wi, col);
           wi++;
+          // hats & tools: extra instanced meshes sharing the entity transform
+          const hat = hatFor(e);
+          if (hat) {
+            const pool = this.hatPools[hat];
+            const hi = hatCount[hat]++;
+            this.m4b.multiplyMatrices(m4, hatLocal);
+            pool.mesh.setMatrixAt(hi, this.m4b);
+            col.setRGB(sh * 0.97, sh * 0.97, sh * 0.95);
+            pool.mesh.setColorAt(hi, col);
+          }
+          const tool = toolFor(e);
+          if (tool) {
+            const pool = this.toolPools[tool]!;
+            const ti = toolCount[tool]!;
+            toolCount[tool] = ti + 1;
+            this.m4b.multiplyMatrices(m4, toolLocal);
+            pool.mesh.setMatrixAt(ti, this.m4b);
+            col.setRGB(sh, sh, sh);
+            pool.mesh.setColorAt(ti, col);
+          }
         }
       }
       for (const [p, n] of [[pools.wb, nw], [pools.wc, nw], [pools.sb, ns], [pools.sc, ns]] as Array<[Pool, number]>) {
@@ -220,6 +361,18 @@ export class EntityRenderer {
         p.mesh.instanceMatrix.needsUpdate = true;
         if (p.mesh.instanceColor) p.mesh.instanceColor.needsUpdate = true;
       }
+    }
+    for (const k of HAT_KEYS) {
+      const pool = this.hatPools[k];
+      pool.mesh.count = hatCount[k];
+      pool.mesh.instanceMatrix.needsUpdate = true;
+      if (pool.mesh.instanceColor) pool.mesh.instanceColor.needsUpdate = true;
+    }
+    for (const k of TOOL_KINDS) {
+      const pool = this.toolPools[k]!;
+      pool.mesh.count = toolCount[k] || 0;
+      pool.mesh.instanceMatrix.needsUpdate = true;
+      if (pool.mesh.instanceColor) pool.mesh.instanceColor.needsUpdate = true;
     }
   }
 
@@ -230,6 +383,8 @@ export class EntityRenderer {
       if (!p) continue;
       p.wb.mesh.dispose(); p.wc.mesh.dispose(); p.sb.mesh.dispose(); p.sc.mesh.dispose();
     }
+    for (const k of HAT_KEYS) this.hatPools[k].mesh.dispose();
+    for (const k of TOOL_KINDS) this.toolPools[k]?.mesh.dispose();
     this.matBase.dispose();
     this.matCloth.dispose();
   }

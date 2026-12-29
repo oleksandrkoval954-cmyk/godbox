@@ -1,7 +1,8 @@
 import { SPECIES_ORDER, TILES, clamp, type RaceId } from '../core/constants';
-import type { Civ, City, Entity, HistoryEvent, Tree, Volcano, WorldParams } from '../core/types';
+import type { Civ, City, Entity, HistoryEvent, Ship, Tree, Volcano, WorldParams } from '../core/types';
 import type { GameEngine } from '../engine/GameEngine';
 import { emptyStats } from '../sim/Civic';
+import { ensureCitizen } from '../sim/Citizen';
 import { randPersonName } from '../sim/names';
 import { recomputeAll } from '../world/BiomeSystem';
 import { World } from '../world/World';
@@ -35,6 +36,7 @@ interface SaveData {
   cities: City[];
   entities: Entity[];
   nextEntityId: number;
+  ships?: Ship[];
   volcanoes: Volcano[];
   speed: number;
 }
@@ -178,6 +180,7 @@ function serialize(engine: GameEngine): SaveData {
     cities: engine.civs.cities,
     entities: engine.entities.entities,
     nextEntityId: engine.entities.nextId,
+    ships: engine.ships.ships,
     volcanoes: engine.physics.volcanoes,
     speed: engine.speed,
   };
@@ -253,6 +256,7 @@ function applySave(engine: GameEngine, d: SaveData): void {
     if (typeof e.think !== 'number') e.think = 4;
     if (typeof e.name !== 'string') e.name = '';
     if (!e.name && e.kind !== 'animal') e.name = randPersonName(Math.random, e.species as RaceId);
+    if (e.kind !== 'animal') ensureCitizen(e);
     es.byId.set(e.id, e);
     es.counts[e.species] = (es.counts[e.species] || 0) + 1;
   }
@@ -260,6 +264,8 @@ function applySave(engine: GameEngine, d: SaveData): void {
   for (const e of es.entities) es.nextId = Math.max(es.nextId, e.id + 1);
   es.hashDirty = true;
 
+  engine.ships.ships = data.ships || [];
+  engine.ships.rebuild();
   engine.physics.volcanoes = data.volcanoes || [];
   engine.physics.meteors = [];
 

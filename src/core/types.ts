@@ -78,7 +78,8 @@ export interface WorldParams {
 
 export type Role =
   | 'villager' | 'farmer' | 'woodcutter' | 'builder' | 'miner' | 'soldier' | 'settler'
-  | 'hunter' | 'fisher' | 'trader' | 'explorer';
+  | 'hunter' | 'fisher' | 'trader' | 'explorer'
+  | 'miller' | 'baker' | 'carpenter' | 'smith' | 'smelter' | 'sailor' | 'healer' | 'teacher';
 
 export type TaskKind =
   | ''
@@ -99,7 +100,16 @@ export type TaskKind =
   | 'explore'
   | 'pickup'
   | 'haul'
-  | 'forage';
+  | 'forage'
+  | 'mill'
+  | 'bake'
+  | 'saw'
+  | 'smelt'
+  | 'smith'
+  | 'repair'
+  | 'sail'
+  | 'teach'
+  | 'heal';
 
 export interface ResourceStock {
   wood: number;
@@ -108,6 +118,11 @@ export interface ResourceStock {
   iron: number;
   coal: number;
   gold: number;
+  planks: number;
+  grain: number;
+  flour: number;
+  metal: number;
+  tools: number;
 }
 
 export type OreKind = 'stone' | 'iron' | 'coal' | 'gold';
@@ -123,7 +138,13 @@ export interface Relation {
 
 export type BuildingType =
   | 'townhall' | 'house' | 'temple' | 'tower' | 'barracks' | 'farm' | 'mine' | 'dock'
-  | 'warehouse' | 'sawmill' | 'workshop' | 'forge' | 'market' | 'road';
+  | 'warehouse' | 'sawmill' | 'workshop' | 'forge' | 'market' | 'road'
+  | 'mill' | 'bakery' | 'smelter';
+
+export interface BuildingLogEntry {
+  day: number;
+  text: string;
+}
 
 export interface Building {
   type: BuildingType;
@@ -144,6 +165,10 @@ export interface Building {
   maxReserve?: number;
   ore?: OreKind;
   depleted?: boolean;
+  /** 0..100 structural condition, decays with weather and time */
+  condition?: number;
+  /** construction / repair / upgrade chronicle */
+  log?: BuildingLogEntry[];
 }
 
 export interface CityStats {
@@ -170,6 +195,9 @@ export interface CityStats {
   roads: number;
   towers: number;
   docks: number;
+  mills: number;
+  bakeries: number;
+  smelters: number;
   /** ore-rich cells in territory */
   ore: number;
   ironOre: number;
@@ -239,6 +267,48 @@ export interface City {
   log: CityLogEntry[];
   /** consecutive empty-city checks (0 population) before the settlement is abandoned */
   deadTicks?: number;
+  /** shipwright progress at the dock (0..1), set by sailors */
+  shipProg?: number;
+}
+
+export interface CitizenStats {
+  str: number;
+  spd: number;
+  int: number;
+  end: number;
+  brv: number;
+  agi: number;
+  att: number;
+  soc: number;
+  ind: number;
+  lrn: number;
+}
+
+export interface LifeEntry {
+  day: number;
+  text: string;
+}
+
+export interface Ship {
+  id: number;
+  civId: number;
+  color: string;
+  homeCityId: number;
+  destCityId: number;
+  x: number;
+  y: number;
+  dir: number;
+  speed: number;
+  kind: 'trade' | 'fish';
+  cargoKind: keyof ResourceStock | '';
+  cargoAmt: number;
+  capacity: number;
+  state: 'docked' | 'sail';
+  timer: number;
+  path: number[] | null;
+  pathI: number;
+  hp: number;
+  maxHp: number;
 }
 
 export interface Civ {
@@ -271,6 +341,10 @@ export interface Civ {
   kills: number;
   losses: number;
   nextRulerChange: number;
+  /** unlocked technology branch ids */
+  techs?: string[];
+  /** progress toward the next technology */
+  techXp?: number;
 }
 
 export interface WarPlan {
@@ -336,6 +410,25 @@ export interface Entity {
   invFood: number;
   /** tick when this woodcutter last felled a tree */
   fellTick?: number;
+  /** individual characteristics (absent on animals) */
+  stats?: CitizenStats;
+  /** individual trait ids */
+  traits?: string[];
+  /** profession skill progress 0..100 by role key */
+  skills?: Record<string, number>;
+  /** 0 or 1 */
+  sex?: number;
+  parentIds?: number[];
+  parentNames?: string[];
+  spouseId?: number;
+  spouseName?: string;
+  childNames?: string[];
+  life?: LifeEntry[];
+  goal?: string;
+  /** coming-of-age event already recorded */
+  adult?: boolean;
+  /** last role a life-log coincidence was noted for */
+  lastRole?: string;
 }
 
 export interface Volcano {
@@ -363,9 +456,10 @@ export interface SelectionSection {
 }
 
 export interface SelectionInfo {
-  type: 'entity' | 'city' | 'tile' | 'civ';
+  type: 'entity' | 'city' | 'tile' | 'civ' | 'building';
   entityId?: number;
   cityId?: number;
+  buildingIndex?: number;
   civId?: number;
   x: number;
   y: number;
@@ -427,6 +521,7 @@ export interface UiSnapshot {
   day: number;
   hour: number;
   year: number;
+  season: string;
   timeOfDay: number;
   speed: number;
   paused: boolean;

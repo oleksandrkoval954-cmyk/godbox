@@ -1,15 +1,16 @@
 import {
-  ANIMAL_ORDER, Biome, QUALITY, RACES, SPECIES, TICKS_PER_SECOND, TreeKind, clamp,
+  ANIMAL_ORDER, Biome, QUALITY, RACES, SEASON_FARM, SEASON_FISH, SPECIES, TICKS_PER_SECOND, TreeKind, clamp, seasonOf,
   type AnimalId, type RaceId, type SpeciesId,
 } from '../core/constants';
 import { mulberry32 } from '../core/noise';
-import type { Building, City, Civ, Entity, EntityKind, ResourceStock, TaskKind } from '../core/types';
+import type { Building, BuildingType, City, Civ, Entity, EntityKind, ResourceStock, Role, TaskKind } from '../core/types';
 import type { GameEngine } from '../engine/GameEngine';
 import type { World } from '../world/World';
 import { growTree } from '../world/WorldGenerator';
 import {
-  CARRY, CARRY_AMOUNT, CARRY_KIND, CARRY_OF, CHILD_AGE, ORE_NAMES, RACE_TRAITS, logCity,
+  CARRY, CARRY_AMOUNT, CARRY_KIND, CARRY_OF, CHILD_AGE, ORE_NAMES, RACE_TRAITS, RES_KEYS, ROLE_SKILL_NAMES, TEEN_AGE, logCity,
 } from './Civic';
+import { addSkillXp, carryMult, cautionMult, ensureCitizen, lifeEvent, speedMult, workMult } from './Citizen';
 import { randPersonName } from './names';
 
 const HASH_SIZE = 48;
@@ -151,6 +152,7 @@ export class EntitySystem {
     } else if (kind === 'settler') {
       e.role = 'settler';
     }
+    if (kind !== 'animal') ensureCitizen(e);
     this.entities.push(e);
     this.byId.set(e.id, e);
     this.counts[species] = (this.counts[species] || 0) + 1;
@@ -263,7 +265,7 @@ export class EntitySystem {
     return this.passCell(((y | 0) * w.size + (x | 0)));
   }
 
-  private moveTowards(e: Entity, tx: number, ty: number, dt: number, speedMult: number): boolean {
+  private moveTowards(e: Entity, tx: number, ty: number, dt: number, spdMult: number): boolean {
     const dx = tx - e.x;
     const dy = ty - e.y;
     const dist = Math.hypot(dx, dy);
@@ -272,7 +274,8 @@ export class EntitySystem {
       return true;
     }
     e.dir = Math.atan2(dx, dy);
-    let step = e.speed * speedMult * dt;
+    const personal = e.kind === 'animal' ? 1 : speedMult(e);
+    let step = e.speed * spdMult * dt * personal;
     if (step > dist) step = dist;
     const mx = dx / dist;
     const my = dy / dist;
@@ -886,7 +889,9 @@ export class EntitySystem {
     e.bestDist = 999;
     e.timer = 0;
     e.moving = true;
-    e.hasWork = task === 'chop' || task === 'mine' || task === 'farm' || task === 'build' || task === 'hunt' || task === 'fish';
+    e.hasWork = task === 'chop' || task === 'mine' || task === 'farm' || task === 'build' || task === 'hunt' || task === 'fish' ||
+      task === 'mill' || task === 'bake' || task === 'saw' || task === 'smelt' || task === 'smith' || task === 'repair' ||
+      task === 'sail' || task === 'teach' || task === 'heal';
     // route around water and other obstacles when the straight line is blocked
     e.path = this.straightClear(e.x, e.y, x, y) ? null : this.findPath(e.x, e.y, x, y);
     e.pathI = 0;
@@ -1032,12 +1037,15 @@ export class EntitySystem {
   private findVillagerThreat(e: Entity, civ: Civ): Entity | null {
     let threat: Entity | null = null;
     let bestScore = Infinity;
-    this.forEachInRadius(e.x, e.y, VILLAGER_BEAST_SENSE, (o, d) => {
+    const cm = cautionMult(e);
+    const beastSense = VILLAGER_BEAST_SENSE * cm;
+    const soldierSense = VILLAGER_SOLDIER_SENSE * cm;
+    this.forEachInRadius(e.x, e.y, beastSense, (o, d) => {
       if (!o.alive || o.id === e.id) return;
       let score = Infinity;
       if (o.kind === 'animal') {
-        if (o.species === 'bear' && d <= VILLAGER_BEAST_SENSE) score = d;
-      } else if (o.kind === 'soldier' && d <= VILLAGER_SOLDIER_SENSE && this.game.civs.atWar(civ.id, o.civId)) {
+        if (o.species === 'bear' && d <= beastSense) score = d;
+      } else if (o.kind === 'soldier' && d <= soldierSense && this.game.civs.atWar(civ.id, o.civId)) {
         score = d - 2;
       }
       if (score < bestScore) {
@@ -1068,31 +1076,104 @@ export class EntitySystem {
   }
 
   // ----- profession planners: return true when a task was assigned -----
+  private planRepair(e: Entity, city: City): boolean {
+    const ccx = city.cx + 0.5;
+    const ccy = city.cy + 0.5;
+    let best = -1;
+    let low = 58;
+    for (let i = 0; i < city.buildings.length; i++) {
+      const b = city.buildings[i];
+      if (!b.built || b.type === 'road') continue;
+      const c = b.condition ?? 100;
+      if (c < low) {
+        low = c;
+        best = i;
+      }
+    }
+    if (best < 0) return false;
+    const b = city.buildings[best];
+    const fxX = ccx + b.ox;
+    const fxY = ccy + b.oz;
+    const p = this.standPoint(fxX, fxY, ccx, ccy, 0.95) || this.standPoint(fxX, fxY, e.x, e.y, 1.05);
+    if (!p) return false;
+    const S = this.w.size;
+    const cell = clamp(Math.floor(p.y), 0, S - 1) * S + clamp(Math.floor(p.x), 0, S - 1);
+    this.beginTravel(e, p.x, p.y, 'walk', 'repair', cell);
+    e.jobIdx = best;
+    e.haulKind = 0;
+    e.haulAmt = 0;
+    return true;
+  }
+
+  private grantXp(e: Entity, role: string, base: number): void {
+    if (e.kind !== 'villager') return;
+    const res = addSkillXp(e, role, base);
+    if (res.levelUp) {
+      const lvl = Math.floor(res.skill / 10);
+      lifeEvent(e, this.w.day, `Навык «${ROLE_SKILL_NAMES[role as Role] || role}» повышен до уровня ${lvl}`);
+    }
+  }
+
+  private planAt(e: Entity, city: City, type: BuildingType, task: TaskKind): boolean {
+    const ccx = city.cx + 0.5;
+    const ccy = city.cy + 0.5;
+    const list: number[] = [];
+    for (let i = 0; i < city.buildings.length; i++) {
+      const b = city.buildings[i];
+      if (b.type === type && b.built) list.push(i);
+    }
+    if (list.length === 0) return false;
+    const idx = list[e.id % list.length];
+    const b = city.buildings[idx];
+    const fxX = ccx + b.ox;
+    const fxY = ccy + b.oz;
+    const p = this.standPoint(fxX, fxY, ccx, ccy, 1.0) || this.standPoint(fxX, fxY, e.x, e.y, 1.1);
+    if (!p) return false;
+    const S = this.w.size;
+    const cell = clamp(Math.floor(p.y), 0, S - 1) * S + clamp(Math.floor(p.x), 0, S - 1);
+    this.beginTravel(e, p.x, p.y, 'walk', task, cell);
+    e.jobIdx = idx;
+    return true;
+  }
+
   private planBuilder(e: Entity, city: City, civ: Civ): boolean {
     const w = this.w;
     const S = w.size;
     const ccx = city.cx + 0.5;
     const ccy = city.cy + 0.5;
-    const idx = city.buildings.findIndex((b) => !b.built);
-    if (idx < 0) return false;
-    const b = city.buildings[idx];
-    const needs = b.needs || {};
-    const got = b.got || {};
-    const keys: (keyof ResourceStock)[] = ['wood', 'stone', 'iron', 'gold'];
-    let kind: keyof ResourceStock | null = null;
-    let need = 0;
-    for (const k of keys) {
-      const n = (needs[k] || 0) - (got[k] || 0);
-      if (n > 0.01) {
-        kind = k;
-        need = n;
-        break;
+    // pick a site: one whose materials are all on hand first, otherwise one whose next material is in stock
+    let buildIdx = -1;
+    let fetchIdx = -1;
+    let fetchKind: keyof ResourceStock | null = null;
+    let waitIdx = -1;
+    for (let i = 0; i < city.buildings.length; i++) {
+      const b = city.buildings[i];
+      if (b.built) continue;
+      if (waitIdx < 0) waitIdx = i;
+      const needs = b.needs || {};
+      const got = b.got || {};
+      let kind: keyof ResourceStock | null = null;
+      let need = 0;
+      for (const k of RES_KEYS) {
+        const n = (needs[k] || 0) - (got[k] || 0);
+        if (n > 0.01) {
+          kind = k;
+          need = n;
+          break;
+        }
+      }
+      if (!kind) { buildIdx = i; break; }
+      // even a partial amount from the stockpile is worth carrying to the site
+      if (fetchIdx < 0 && city.res[kind] >= Math.min(need, 0.05)) {
+        fetchIdx = i;
+        fetchKind = kind;
       }
     }
-    const fxX = ccx + b.ox;
-    const fxY = ccy + b.oz;
-    if (!kind) {
+    if (buildIdx >= 0) {
       // every material has been delivered: build
+      const b = city.buildings[buildIdx];
+      const fxX = ccx + b.ox;
+      const fxY = ccy + b.oz;
       const p = this.standPoint(fxX, fxY, ccx, ccy, 0.85) || this.standPoint(fxX, fxY, e.x, e.y, 1.0);
       if (!p) return false;
       const cell = clamp(Math.floor(p.y), 0, S - 1) * S + clamp(Math.floor(p.x), 0, S - 1);
@@ -1100,8 +1181,24 @@ export class EntitySystem {
       e.jobIdx = -1;
       return true;
     }
-    if (city.res[kind] < Math.min(need, 1) - 0.001) {
+    // nothing can be finished or supplied right now: worn buildings come first
+    if (this.planRepair(e, city)) return true;
+    if (fetchIdx >= 0 && fetchKind) {
+      // fetch the material from the stockpile and carry it to the construction site
+      const sp = this.stockPoint(e, city);
+      e.jobIdx = fetchIdx;
+      e.haulKind = CARRY_OF[fetchKind];
+      e.haulAmt = 0;
+      e.carry = CARRY_NONE;
+      e.targetCell = -1;
+      this.beginTravel(e, sp.x, sp.y, 'walk', 'pickup', -1);
+      return true;
+    }
+    if (waitIdx >= 0) {
       // nothing in the stockpile yet: wait by the site until woodcutters / miners bring some
+      const b = city.buildings[waitIdx];
+      const fxX = ccx + b.ox;
+      const fxY = ccy + b.oz;
       const p = this.standPoint(fxX, fxY, ccx, ccy, 1.3) || this.standPoint(fxX, fxY, e.x, e.y, 1.4);
       if (p) {
         e.jobIdx = -1;
@@ -1114,19 +1211,9 @@ export class EntitySystem {
         }
         return true;
       }
-      return false;
     }
-    // fetch the material from the stockpile and carry it to the construction site
-    const sp = this.stockPoint(e, city);
-    e.jobIdx = idx;
-    e.haulKind = CARRY_OF[kind];
-    e.haulAmt = 0;
-    e.carry = CARRY_NONE;
-    e.targetCell = -1;
-    this.beginTravel(e, sp.x, sp.y, 'walk', 'pickup', -1);
-    void need;
     void civ;
-    return true;
+    return false;
   }
 
   private planWoodcutter(e: Entity, city: City, civ: Civ): boolean {
@@ -1167,10 +1254,10 @@ export class EntitySystem {
     if (mines.length > 0) {
       let list = mines;
       if (city.res.stone < 24) {
-        // construction starves for stone: work a stone mine, or quarry rocks with half the crew
+        // construction starves for stone: work a stone mine, or quarry rocks with part of the crew
         const stoneMines = mines.filter((i) => (city.buildings[i].ore || 'stone') === 'stone');
         if (stoneMines.length > 0) list = stoneMines;
-        else if (e.id % 2 === 0) list = [];
+        else if (e.id % 3 === 0) list = [];
       }
       if (list.length > 0) {
         const mi = list[e.id % list.length];
@@ -1472,6 +1559,14 @@ export class EntitySystem {
       case 'fisher': planned = this.planFisher(e, city, civ); break;
       case 'trader': planned = this.planTrader(e, city, civ); break;
       case 'explorer': planned = this.planExplorer(e, city, civ); break;
+      case 'miller': planned = this.planAt(e, city, 'mill', 'mill'); break;
+      case 'baker': planned = this.planAt(e, city, 'bakery', 'bake'); break;
+      case 'carpenter': planned = this.planAt(e, city, 'sawmill', 'saw'); break;
+      case 'smith': planned = this.planAt(e, city, 'forge', 'smith'); break;
+      case 'smelter': planned = this.planAt(e, city, 'smelter', 'smelt'); break;
+      case 'sailor': planned = this.planAt(e, city, 'dock', 'sail'); break;
+      case 'healer': planned = this.planAt(e, city, 'temple', 'heal'); break;
+      case 'teacher': planned = this.planAt(e, city, 'townhall', 'teach'); break;
       default: break;
     }
     if (planned) return;
@@ -1521,6 +1616,27 @@ export class EntitySystem {
         break;
       case 'hunt':
         fx.burstAt(e.tx, e.ty, 'debris', 0.34);
+        break;
+      case 'mill':
+      case 'bake':
+        fx.burstAt(fxX, fxY, 'smoke', 0.34);
+        break;
+      case 'saw':
+        fx.burstAt(fxX, fxY, 'debris', 0.36);
+        break;
+      case 'smelt':
+      case 'smith':
+        fx.burstAt(fxX, fxY, Math.random() < 0.5 ? 'spark' : 'smoke', 0.38);
+        break;
+      case 'repair':
+        fx.burstAt(fxX, fxY, 'spark', 0.34);
+        break;
+      case 'sail':
+        fx.burstAt(fxX, fxY, 'splash', 0.36);
+        break;
+      case 'teach':
+      case 'heal':
+        fx.burstAt(fxX, fxY, 'spark', 0.3);
         break;
       default:
         break;
@@ -1575,7 +1691,7 @@ export class EntitySystem {
     const needs = b.needs || {};
     const got = b.got || {};
     const need = (needs[kind] || 0) - (got[kind] || 0);
-    const take = Math.min(need, CARRY_AMOUNT[kind] || 3, city.res[kind]);
+    const take = Math.min(need, (CARRY_AMOUNT[kind] || 3) * carryMult(e), city.res[kind]);
     if (take < 0.02) {
       e.jobIdx = -1;
       e.haulKind = 0;
@@ -1639,8 +1755,10 @@ export class EntitySystem {
         if (e.targetCell >= 0 && this.fellWoodTree(e.targetCell, tick, e)) {
           const cell = e.targetCell;
           this.game.fx?.burstAt((cell % S) + 0.5, ((cell / S) | 0) + 0.5, 'debris', 0.65);
+          const wm = workMult(e, 'woodcutter');
           e.carry = CARRY.WOOD;
-          e.haulAmt = (CARRY_AMOUNT.wood || 5) * tr.woodYield;
+          e.haulAmt = (CARRY_AMOUNT.wood || 5) * tr.woodYield * wm;
+          this.grantXp(e, 'woodcutter', 1.0);
           this.startDeliver(e, city);
         } else {
           this.restInPlace(e, '', 0.3, 0.8);
@@ -1649,13 +1767,14 @@ export class EntitySystem {
       }
       case 'mine': {
         let kind: keyof ResourceStock = 'stone';
-        let amt = (CARRY_AMOUNT.stone || 4) * tr.stoneYield;
+        const wm = workMult(e, 'miner');
+        let amt = (CARRY_AMOUNT.stone || 4) * tr.stoneYield * wm;
         if (e.jobIdx >= 0) {
           const b = city.buildings[e.jobIdx];
           if (b && b.type === 'mine' && b.built && !b.depleted) {
             const ore = b.ore || 'stone';
             kind = ore;
-            amt = (CARRY_AMOUNT[ore] || 3) * (ore === 'stone' ? tr.stoneYield : tr.minYield);
+            amt = (CARRY_AMOUNT[ore] || 3) * (ore === 'stone' ? tr.stoneYield : tr.minYield) * wm;
             b.reserve = Math.max(0, (b.reserve ?? 0) - 1);
             if (b.reserve <= 0) {
               b.depleted = true;
@@ -1670,6 +1789,7 @@ export class EntitySystem {
         }
         e.carry = CARRY_OF[kind];
         e.haulAmt = Math.max(1, amt);
+        this.grantXp(e, 'miner', 1.0);
         this.startDeliver(e, city);
         break;
       }
@@ -1681,21 +1801,34 @@ export class EntitySystem {
             break;
           }
         }
-        e.carry = CARRY.FOOD;
-        e.haulAmt = (onFarm ? 1.8 : 0.9) * tr.foodYield;
+        const sf = SEASON_FARM[seasonOf(w.day)];
+        const wm = workMult(e, 'farmer');
+        if ((city.stats?.mills || 0) > 0) {
+          e.carry = CARRY.GRAIN;
+          e.haulAmt = (onFarm ? 1.8 : 0.7) * tr.foodYield * sf * wm;
+        } else {
+          e.carry = CARRY.FOOD;
+          e.haulAmt = (onFarm ? 1.8 : 0.9) * tr.foodYield * (0.55 + 0.45 * sf) * wm;
+        }
+        this.grantXp(e, 'farmer', 1.0);
         this.startDeliver(e, city);
         break;
       }
       case 'berries': {
+        const wm = workMult(e, 'farmer');
         e.carry = CARRY.FOOD;
-        e.haulAmt = 1.4 * tr.foodYield;
+        e.haulAmt = 1.4 * tr.foodYield * wm;
+        this.grantXp(e, 'farmer', 0.6);
         this.startDeliver(e, city);
         break;
       }
       case 'fish': {
         const hasDock = city.buildings.some((b) => b.type === 'dock' && b.built);
+        const wm = workMult(e, 'fisher');
+        const sf = SEASON_FISH[seasonOf(w.day)];
         e.carry = CARRY.FOOD;
-        e.haulAmt = (2.2 + (hasDock ? 0.8 : 0)) * tr.foodYield;
+        e.haulAmt = (2.2 + (hasDock ? 0.8 : 0)) * tr.foodYield * sf * wm;
+        this.grantXp(e, 'fisher', 1.0);
         this.startDeliver(e, city);
         break;
       }
@@ -1707,7 +1840,8 @@ export class EntitySystem {
           this.game.fx?.burstAt(t.x, t.y, 'smoke', 0.5);
           this.killEntity(t, 'hunted');
           e.carry = CARRY.FOOD;
-          e.haulAmt = base * tr.huntYield;
+          e.haulAmt = base * tr.huntYield * workMult(e, 'hunter');
+          this.grantXp(e, 'hunter', 1.0);
           this.startDeliver(e, city);
         } else {
           this.restInPlace(e, '', 0.3, 0.8);
@@ -1715,16 +1849,194 @@ export class EntitySystem {
         break;
       }
       case 'trade': {
-        const gold = 1.1 + (city.official ? city.level : 0) * 0.25;
+        const techs = civ.techs || [];
+        const wm = workMult(e, 'trader');
+        const gold = (1.1 + (city.official ? city.level : 0) * 0.25) * wm * (techs.includes('trade') ? 1.25 : 1) + ((city.stats?.markets || 0) > 1 ? 0.3 : 0);
         this.game.civs.addCityRes(city, 'gold', gold);
         this.game.fx?.burstAt(e.x, e.y, 'spark', 0.4);
+        this.grantXp(e, 'trader', 1.0);
         this.restInPlace(e, '', 0.5, 1.2);
+        break;
+      }
+      case 'build': {
+        this.grantXp(e, 'builder', 0.9);
+        this.restInPlace(e, '', 0.25, 0.7);
+        break;
+      }
+      case 'repair': {
+        const b = e.jobIdx >= 0 ? city.buildings[e.jobIdx] : undefined;
+        if (b && b.built && b.type !== 'road') {
+          const wm = workMult(e, 'builder');
+          const cond = b.condition ?? 100;
+          if (cond < 100) {
+            let used = false;
+            for (const k of ['planks', 'wood', 'stone'] as (keyof ResourceStock)[]) {
+              if (city.res[k] >= 0.5) {
+                city.res[k] -= 0.5;
+                used = true;
+                break;
+              }
+            }
+            if (used || cond < 60) {
+              b.condition = Math.min(100, cond + (8 + 6 * wm) * (used ? 1 : 0.4));
+              this.game.fx?.burstAt(city.cx + 0.5 + b.ox, city.cy + 0.5 + b.oz, 'spark', 0.35);
+              if (b.condition >= 100 || cond < 40) {
+                b.log = b.log || [];
+                b.log.push({ day: this.w.day, text: `Ремонт (состояние ${Math.round(b.condition)}%)` });
+                if (b.log.length > 12) b.log.splice(0, b.log.length - 12);
+              }
+              this.grantXp(e, 'builder', 0.5);
+            }
+          }
+        }
+        e.jobIdx = -1;
+        this.restInPlace(e, '', 0.3, 0.8);
+        break;
+      }
+      case 'mill': {
+        const b = e.jobIdx >= 0 ? city.buildings[e.jobIdx] : undefined;
+        const wm = workMult(e, 'miller');
+        if (b && b.built && b.type === 'mill') {
+          const take = Math.min(city.res.grain, 2.4 * wm);
+          if (take >= 0.2) {
+            city.res.grain -= take;
+            this.game.civs.addCityRes(city, 'flour', take * (0.9 + 0.1 * wm));
+            this.game.fx?.burstAt(city.cx + 0.5 + b.ox, city.cy + 0.5 + b.oz, 'smoke', 0.3);
+            this.grantXp(e, 'miller', 1.0);
+          }
+        }
+        e.jobIdx = -1;
+        this.restInPlace(e, '', 0.5, 1.2);
+        break;
+      }
+      case 'bake': {
+        const b = e.jobIdx >= 0 ? city.buildings[e.jobIdx] : undefined;
+        const wm = workMult(e, 'baker');
+        e.jobIdx = -1;
+        if (b && b.built && b.type === 'bakery') {
+          const take = Math.min(city.res.flour, 2.4 * wm);
+          if (take >= 0.15) {
+            city.res.flour -= take;
+            this.game.fx?.burstAt(city.cx + 0.5 + b.ox, city.cy + 0.5 + b.oz, 'smoke', 0.32);
+            e.carry = CARRY.FOOD;
+            e.haulAmt = take * 1.7;
+            this.grantXp(e, 'baker', 1.0);
+            this.startDeliver(e, city);
+            break;
+          }
+        }
+        this.restInPlace(e, '', 0.8, 1.6);
+        break;
+      }
+      case 'saw': {
+        const b = e.jobIdx >= 0 ? city.buildings[e.jobIdx] : undefined;
+        const wm = workMult(e, 'carpenter');
+        if (b && b.built && b.type === 'sawmill') {
+          const take = Math.min(city.res.wood, 2 * wm);
+          if (take >= 0.2) {
+            city.res.wood -= take;
+            this.game.civs.addCityRes(city, 'planks', take * 0.55);
+            this.game.fx?.burstAt(city.cx + 0.5 + b.ox, city.cy + 0.5 + b.oz, 'debris', 0.35);
+            this.grantXp(e, 'carpenter', 1.0);
+          }
+        }
+        e.jobIdx = -1;
+        this.restInPlace(e, '', 0.5, 1.2);
+        break;
+      }
+      case 'smelt': {
+        const b = e.jobIdx >= 0 ? city.buildings[e.jobIdx] : undefined;
+        const wm = workMult(e, 'smelter');
+        if (b && b.built && b.type === 'smelter') {
+          const take = Math.min(city.res.iron, 1.2 * wm);
+          if (take >= 0.1) {
+            // coal makes the furnace hotter: with coal the yield is higher
+            const coalUse = Math.min(city.res.coal, take * 0.5);
+            const fueled = coalUse >= take * 0.5 - 0.001;
+            city.res.iron -= take;
+            city.res.coal -= coalUse;
+            this.game.civs.addCityRes(city, 'metal', take * (fueled ? 0.95 : 0.7));
+            this.game.fx?.burstAt(city.cx + 0.5 + b.ox, city.cy + 0.5 + b.oz, 'spark', 0.4);
+            this.grantXp(e, 'smelter', 1.0);
+          }
+        }
+        e.jobIdx = -1;
+        this.restInPlace(e, '', 0.5, 1.2);
+        break;
+      }
+      case 'smith': {
+        const b = e.jobIdx >= 0 ? city.buildings[e.jobIdx] : undefined;
+        const wm = workMult(e, 'smith');
+        if (b && b.built && b.type === 'forge') {
+          const take = Math.min(city.res.metal, 1.0 * wm);
+          if (take >= 0.1) {
+            city.res.metal -= take;
+            this.game.civs.addCityRes(city, 'tools', take * 0.8);
+            this.game.fx?.burstAt(city.cx + 0.5 + b.ox, city.cy + 0.5 + b.oz, 'spark', 0.4);
+            this.grantXp(e, 'smith', 1.0);
+          }
+        }
+        e.jobIdx = -1;
+        this.restInPlace(e, '', 0.5, 1.2);
+        break;
+      }
+      case 'sail': {
+        const b = e.jobIdx >= 0 ? city.buildings[e.jobIdx] : undefined;
+        e.jobIdx = -1;
+        if (b && b.built && b.type === 'dock' && city.res.wood >= 6) {
+          city.shipProg = Math.min(1, (city.shipProg || 0) + 0.07 * workMult(e, 'sailor'));
+          this.game.fx?.burstAt(city.cx + 0.5 + b.ox, city.cy + 0.5 + b.oz, 'splash', 0.36);
+          this.grantXp(e, 'sailor', 1.0);
+        }
+        this.restInPlace(e, '', 0.6, 1.4);
+        break;
+      }
+      case 'teach': {
+        e.jobIdx = -1;
+        let pupil: Entity | null = null;
+        let bestD = 14;
+        this.forEachInRadius(e.x, e.y, 14, (o, d) => {
+          if (o.kind !== 'villager' || o.id === e.id || !o.alive) return;
+          if (o.civId !== e.civId || o.cityId !== e.cityId) return;
+          if (o.age >= CHILD_AGE || d >= bestD) return;
+          bestD = d;
+          pupil = o;
+        });
+        if (pupil) {
+          const profs: Role[] = ['farmer', 'builder', 'miner', 'woodcutter', 'fisher', 'hunter'];
+          const p = pupil as Entity;
+          addSkillXp(p, profs[p.id % profs.length], 0.6);
+          this.game.fx?.burstAt(e.x, e.y, 'spark', 0.3);
+        }
+        this.grantXp(e, 'teacher', 0.8);
+        this.restInPlace(e, '', 0.8, 1.6);
+        break;
+      }
+      case 'heal': {
+        e.jobIdx = -1;
+        let patient: Entity | null = null;
+        let worst = 0.85;
+        this.forEachInRadius(e.x, e.y, 12, (o, d) => {
+          if (o.kind !== 'villager' || !o.alive || o.civId !== e.civId || o.cityId !== e.cityId) return;
+          void d;
+          const frac = o.hp / Math.max(1, o.maxHp);
+          if (frac < worst) {
+            worst = frac;
+            patient = o;
+          }
+        });
+        if (patient) {
+          const p = patient as Entity;
+          p.hp = Math.min(p.maxHp, p.hp + p.maxHp * 0.25);
+          this.game.fx?.burstAt(p.x, p.y, 'spark', 0.34);
+        }
+        this.grantXp(e, 'healer', 0.8);
+        this.restInPlace(e, '', 0.8, 1.6);
         break;
       }
       case 'water':
         this.restInPlace(e, '', 0.4, 1.0);
         break;
-      case 'build':
       default:
         this.restInPlace(e, '', 0.25, 0.7);
         break;
@@ -1801,6 +2113,23 @@ export class EntitySystem {
         e.timer = 3.0 + Math.random() * 2.0;
         e.fxT = 0.05;
         break;
+      case 'mill':
+      case 'bake':
+      case 'saw':
+      case 'smelt':
+      case 'smith':
+      case 'repair':
+      case 'teach':
+      case 'heal':
+        e.state = 'work';
+        e.timer = 2.6 + Math.random() * 1.6;
+        e.fxT = 0.05;
+        break;
+      case 'sail':
+        e.state = 'work';
+        e.timer = 3.2 + Math.random() * 2.0;
+        e.fxT = 0.05;
+        break;
       case 'social': {
         e.state = 'talk';
         e.timer = 1.6 + Math.random() * 1.8;
@@ -1828,6 +2157,11 @@ export class EntitySystem {
     }
     const def = SPECIES[civ.race];
     const child = e.age < CHILD_AGE;
+    if (!child && !e.adult && e.age >= TEEN_AGE) {
+      e.adult = true;
+      e.think = 0;
+      lifeEvent(e, this.w.day, 'Достиг(ла) совершеннолетия');
+    }
     if (child) {
       const s = def.scale * (0.68 + 0.32 * Math.min(1, e.age / CHILD_AGE));
       if (e.scale < s) e.scale = s;

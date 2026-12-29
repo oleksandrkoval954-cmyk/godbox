@@ -14,6 +14,7 @@ import { TerritoryRenderer } from './TerritoryRenderer';
 import { EntityRenderer } from './EntityRenderer';
 import { EffectsRenderer } from './EffectsRenderer';
 import { WeatherRenderer } from './WeatherRenderer';
+import { ShipRenderer } from './ShipRenderer';
 
 function c(hex: string): THREE.Color {
   return new THREE.Color(hex);
@@ -55,6 +56,7 @@ export class Renderer {
   private buildings: BuildingRenderer;
   private territory: TerritoryRenderer;
   private entities: EntityRenderer;
+  private shipsRenderer: ShipRenderer;
   private weather: WeatherRenderer;
   private composer: EffectComposer | null = null;
   private bloomPass: UnrealBloomPass | null = null;
@@ -153,6 +155,8 @@ export class Renderer {
     this.territory.setVisible(engine.showTerritories);
     this.entities = new EntityRenderer(engine);
     this.scene.add(this.entities.group);
+    this.shipsRenderer = new ShipRenderer(engine);
+    this.scene.add(this.shipsRenderer.group);
     this.fx = new EffectsRenderer(engine);
     this.scene.add(this.fx.group);
     this.weather = new WeatherRenderer(engine);
@@ -176,6 +180,7 @@ export class Renderer {
     this.veg.setShadows(Q.shadows);
     this.buildings.setShadows(Q.shadows);
     this.entities.setShadows(Q.shadows);
+    this.shipsRenderer.setShadows(Q.shadows);
     this.veg.invalidate();
     this.setupComposer();
     this.resize();
@@ -368,6 +373,7 @@ export class Renderer {
     this.buildings.update(d);
     this.territory.update(d);
     this.entities.update(time);
+    this.shipsRenderer.update(time);
     this.fx.update(d, time);
     this.weather.update(d, time, this.cam.target.x, this.cam.target.z, clamp(this.cam.dist * 0.62, 16, 66));
 
@@ -389,6 +395,7 @@ export class Renderer {
     this.buildings.dispose();
     this.territory.dispose();
     this.entities.dispose();
+    this.shipsRenderer.dispose();
     this.fx.dispose();
     this.weather.dispose();
     this.webgl.dispose();

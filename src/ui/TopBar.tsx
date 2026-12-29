@@ -43,7 +43,7 @@ export function TopBar({ onOpen }: { onOpen: (m: Exclude<ModalId, null>) => void
       <div className="tb-center">
         <div className="time-readout">
           <div className="tr-day">
-            День {s.day + 1}<span className="tr-year"> · Год {s.year}</span>
+            День {s.day + 1}<span className="tr-year"> · {s.season} · Год {s.year}</span>
           </div>
           <div className="tr-clock">
             <Icon name="clock" size={12} />

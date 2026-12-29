@@ -1,5 +1,5 @@
 import { SPECIES_ORDER, TILES, clamp, type RaceId } from '../core/constants';
-import type { Civ, City, Entity, HistoryEvent, Ship, Tree, Volcano, WorldParams } from '../core/types';
+import type { Caravan, Civ, City, Entity, HistoryEvent, Ship, Tree, Volcano, WorldParams } from '../core/types';
 import type { GameEngine } from '../engine/GameEngine';
 import { emptyStats } from '../sim/Civic';
 import { ensureCitizen } from '../sim/Citizen';
@@ -37,6 +37,7 @@ interface SaveData {
   entities: Entity[];
   nextEntityId: number;
   ships?: Ship[];
+  caravans?: Caravan[];
   volcanoes: Volcano[];
   speed: number;
 }
@@ -181,6 +182,7 @@ function serialize(engine: GameEngine): SaveData {
     entities: engine.entities.entities,
     nextEntityId: engine.entities.nextId,
     ships: engine.ships.ships,
+    caravans: engine.caravans.caravans,
     volcanoes: engine.physics.volcanoes,
     speed: engine.speed,
   };
@@ -245,6 +247,7 @@ function applySave(engine: GameEngine, d: SaveData): void {
   for (const e of es.entities) {
     // defaults for saves created by older versions
     if (typeof e.jobIdx !== 'number') e.jobIdx = -1;
+    if (typeof e.garrisonIdx !== 'number') e.garrisonIdx = -1;
     if (typeof e.haulKind !== 'number') e.haulKind = 0;
     if (typeof e.haulAmt !== 'number') e.haulAmt = 0;
     if (typeof e.invWood !== 'number') e.invWood = 0;
@@ -266,6 +269,8 @@ function applySave(engine: GameEngine, d: SaveData): void {
 
   engine.ships.ships = data.ships || [];
   engine.ships.rebuild();
+  engine.caravans.caravans = data.caravans || [];
+  engine.caravans.rebuild();
   engine.physics.volcanoes = data.volcanoes || [];
   engine.physics.meteors = [];
 

@@ -49,6 +49,8 @@ export class EntitySystem {
   entities: Entity[] = [];
   byId = new Map<number, Entity>();
   nextId = 1;
+  /** temporary allowance above the quality entity cap for people disembarking from ships (they were already counted before boarding) */
+  capBonus = 0;
   counts: Record<string, number> = {};
   hashDirty = true;
   private hashTick = 0;
@@ -88,7 +90,7 @@ export class EntitySystem {
 
   // ---------------- spawn / kill ----------------
   spawnEntity(species: SpeciesId, x: number, y: number, kind: EntityKind, opts?: Partial<Entity>): Entity | null {
-    if (this.entities.length >= QUALITY[this.game.quality].entityCap) return null;
+    if (this.entities.length >= QUALITY[this.game.quality].entityCap + this.capBonus) return null;
     const def = SPECIES[species];
     const e: Entity = {
       id: this.nextId++,
@@ -799,13 +801,20 @@ export class EntitySystem {
       e.bestDist = 999;
       return;
     }
+    if ((e.stuckT || 0) > 0) e.stuckT = Math.max(0, e.stuckT - dt);
     const S = this.w.size;
     if (!e.path) {
-      const np = this.findPath(e.x, e.y, gx, gy);
-      if (np) {
-        e.path = np;
-        e.pathI = 0;
-      } else {
+      // route is missing or was lost: retry A* on a cooldown so stranded walkers do not burn CPU every tick
+      if ((e.stuckT || 0) <= 0) {
+        const np = this.findPath(e.x, e.y, gx, gy);
+        if (np) {
+          e.path = np;
+          e.pathI = 0;
+        } else {
+          e.stuckT = 1.6 + (e.id % 5) * 0.25;
+        }
+      }
+      if (!e.path) {
         e.tx = gx;
         e.ty = gy;
         this.moveTowards(e, gx, gy, dt, 0.95);
@@ -830,10 +839,11 @@ export class EntitySystem {
     e.tx = wx;
     e.ty = wy;
     const arrived = this.moveTowards(e, wx, wy, dt, 1.02);
-    if (!e.moving && !arrived) {
+    if (!e.moving && !arrived && (e.stuckT || 0) <= 0) {
       const np = this.findPath(e.x, e.y, gx, gy);
       e.path = np;
       e.pathI = 0;
+      if (!np) e.stuckT = 1.6 + (e.id % 5) * 0.25;
     }
   }
 
@@ -2497,6 +2507,17 @@ export class EntitySystem {
       }
       return;
     }
+    // stationed garrison: hold the post and defend the settlement
+    if (typeof e.garrisonIdx === 'number' && e.garrisonIdx >= 0) {
+      const gcity = game.civs.getCity(e.cityId);
+      const gb = gcity && gcity.buildings[e.garrisonIdx];
+      if (!gcity || !gb || !gb.built) {
+        e.garrisonIdx = -1;
+      } else {
+        this.updateGarrison(e, tick, dt, civ, gcity, gb);
+        return;
+      }
+    }
     const plan = game.civs.getArmyOrder(civ);
     if (!plan) {
       e.state = 'idle';
@@ -2626,6 +2647,58 @@ export class EntitySystem {
       if (dCity > 1.4 && e.attackCd > 0.3) {
         this.moveTowards(e, tcx, tcy, dt, 0.45);
       }
+    }
+  }
+
+  /** garrison soldier: stays at the tower / fortress / barracks and defends the settlement with ranged attacks */
+  private updateGarrison(e: Entity, tick: number, dt: number, civ: Civ, city: City, b: Building): void {
+    const game = this.game;
+    const bx = city.cx + 0.5 + b.ox;
+    const by = city.cy + 0.5 + b.oz;
+    const range = b.type === 'fortress' ? 9.5 : b.type === 'tower' ? 8 : 5.5;
+    let target: Entity | null = null;
+    let bestD = range;
+    this.forEachInRadius(bx, by, range, (o, d) => {
+      if (o !== e && o.alive && o.kind === 'soldier' && game.civs.atWar(civ.id, o.civId) && d < bestD) {
+        bestD = d;
+        target = o;
+      }
+    });
+    const a = (e.id * 2.399) % (Math.PI * 2);
+    const pr = b.type === 'fortress' ? 1.5 : 1.15;
+    const px = bx + Math.cos(a) * pr;
+    const py = by + Math.sin(a) * pr;
+    if (target) {
+      const t = target as Entity;
+      e.state = 'idle';
+      e.moving = false;
+      e.path = null;
+      e.dir = Math.atan2(t.x - e.x, t.y - e.y);
+      e.attackCd -= dt;
+      if (e.attackCd <= 0) {
+        e.attackCd = (b.type === 'tower' ? 0.85 : b.type === 'fortress' ? 0.75 : 0.65) + Math.random() * 0.2;
+        const dmg = b.type === 'fortress' ? 12 + Math.random() * 9 : b.type === 'tower' ? 10 + Math.random() * 8 : 11 + Math.random() * 9;
+        t.hp -= dmg;
+        game.fx?.burstAt(t.x, t.y, 'spark', 0.5);
+        game.fx?.burstAt(e.x, e.y, 'steam', 0.22);
+        if (t.hp <= 0) {
+          game.civs.notifyKill(civ, t);
+          this.killEntity(t, 'battle');
+        }
+      }
+      return;
+    }
+    e.attackCd = Math.min(0, e.attackCd);
+    const dPost = Math.hypot(px - e.x, py - e.y);
+    if (dPost > 0.35 && this.passableAt(px, py)) {
+      e.state = 'idle';
+      e.tx = px;
+      e.ty = py;
+      this.moveTowards(e, px, py, dt, 0.8);
+    } else {
+      e.moving = false;
+      e.state = 'idle';
+      e.dir = Math.atan2(e.x - bx, e.y - by);
     }
   }
 

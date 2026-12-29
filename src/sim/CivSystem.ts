@@ -11,9 +11,9 @@ import type { GameEngine } from '../engine/GameEngine';
 import { hexToLinear, recomputeColor } from '../world/BiomeSystem';
 import type { World } from '../world/World';
 import {
-  BUILDING_NAMES, CARRY_KIND, CHILD_AGE, HOUSE_SPECS, HOUSE_VARIANT_NAMES, RACE_TRAITS, RES_KEYS, ROLE_NAMES, TECHS, TEEN_AGE,
+  BUILDING_NAMES, CARRY_KIND, CHILD_AGE, DEFENSE_VALUE, GARRISON_SLOTS, HOUSE_SPECS, HOUSE_VARIANT_NAMES, RACE_TRAITS, RES_KEYS, ROLE_NAMES, TECHS, TEEN_AGE,
   defaultTechs, resTotal, specFor, emptyRes, emptyStats, houseCapacity, houseVariantFor, levelName, levelRequirements, logCity,
-  obtainableRes, cityLabel,
+  obtainableRes, cityLabel, wallRing,
 } from './Civic';
 import { ensureCitizen, jobAffinity, lifeEvent, workMult } from './Citizen';
 import { ANIMAL_WEIGHTS } from './EntitySystem';
@@ -121,6 +121,7 @@ export class CivSystem {
     for (const c of this.civs) {
       if (!c.techs) c.techs = defaultTechs(c, (id) => this.cityById.get(id)?.level || 0, (id) => this.cityById.get(id)?.stats?.docks || 0);
       if (c.techXp === undefined) c.techXp = 0;
+      if (!c.colonySites) c.colonySites = [];
     }
     this.w.cityColors = {};
     for (const c of this.cities) {
@@ -162,6 +163,7 @@ export class CivSystem {
     }
     city.res = { ...emptyRes(), ...city.res };
     if (city.shipProg === undefined) city.shipProg = 0;
+    if (city.caravanProg === undefined) city.caravanProg = 0;
     if (city.official === undefined) city.official = true;
     if (city.level === undefined || city.level < (city.official ? 1 : 0)) city.level = city.official ? 1 : 0;
     if (!city.color) city.color = civ ? (city.capital ? civ.color : shadeColor(civ.color, 0.14)) : '#8a8a8a';
@@ -520,6 +522,9 @@ export class CivSystem {
       else if (b.type === 'mill') st.mills++;
       else if (b.type === 'bakery') st.bakeries++;
       else if (b.type === 'smelter') st.smelters++;
+      else if (b.type === 'wall') st.walls++;
+      else if (b.type === 'gate') st.gates++;
+      else if (b.type === 'fortress') st.fortresses++;
     }
     city.builtCount = built;
 
@@ -581,7 +586,12 @@ export class CivSystem {
     st.cells = cells;
     city.stats = st;
     city.statsTick = w.tick;
-    city.defense = st.towers * 6 + st.barracks * 4;
+    city.defense =
+      st.towers * (DEFENSE_VALUE.tower || 0) +
+      st.barracks * (DEFENSE_VALUE.barracks || 0) +
+      Math.min(16, st.walls * (DEFENSE_VALUE.wall || 0)) +
+      st.gates * (DEFENSE_VALUE.gate || 0) +
+      st.fortresses * (DEFENSE_VALUE.fortress || 0);
     city.territoryCells = cells;
     city.occupiedCells = occ;
     let free = 0;
@@ -905,6 +915,79 @@ export class CivSystem {
     return false;
   }
 
+  /** angle of the settlement gate: towards the nearest friendly settlement, or east */
+  private gateAngle(city: City): number {
+    const civ = this.civById.get(city.civId);
+    let best = 0;
+    let bestD = 1e9;
+    if (civ) {
+      for (const id of civ.cities) {
+        const o = this.cityById.get(id);
+        if (!o || o.id === city.id) continue;
+        const d = Math.hypot(o.cx - city.cx, o.cy - city.cy);
+        if (d > 1 && d < bestD) { bestD = d; best = Math.atan2(o.cy - city.cy, o.cx - city.cx); }
+      }
+    }
+    return best;
+  }
+
+  /** deterministic slot on the defensive ring: slot 0 is the gate, slots 1..N-1 are wall segments */
+  private wallSlotFor(city: City, isGate: boolean): { ox: number; oz: number; rot: number } | null {
+    const w = this.w;
+    const ring = wallRing(this.claimTarget(city), city.level);
+    if (city.wallR === undefined || city.wallN === undefined) {
+      city.wallR = ring.R;
+      city.wallN = ring.N;
+    }
+    const R = city.wallR;
+    const N = city.wallN;
+    const base = this.gateAngle(city);
+    const used = new Set<number>();
+    for (const b of city.buildings) {
+      if (b.type !== 'wall' && b.type !== 'gate') continue;
+      const a = Math.atan2(b.oz, b.ox) - base;
+      let k = Math.round((a / (Math.PI * 2)) * N);
+      k = ((k % N) + N) % N;
+      used.add(k);
+    }
+    const cand: number[] = [];
+    if (isGate) {
+      if (!used.has(0)) cand.push(0);
+    }
+    for (let k = 1; k < N; k++) {
+      if (!used.has(k)) cand.push(k);
+    }
+    // a blocked slot (water, foreign land, clash with a building) is skipped so the ring still grows
+    for (const idx of cand) {
+      const a = base + (idx / N) * Math.PI * 2;
+      const ox = Math.cos(a) * R;
+      const oz = Math.sin(a) * R;
+      const gx = Math.floor(city.cx + 0.5 + ox);
+      const gy = Math.floor(city.cy + 0.5 + oz);
+      if (!w.inBounds(gx, gy)) continue;
+      const ci = gy * w.size + gx;
+      if (w.isWater(ci) || w.lava[ci] > 0.25) continue;
+      if (!this.game.terrain.setPassableCheck(ci)) continue;
+      let clash = false;
+      for (const b of city.buildings) {
+        if (b.type === 'wall' || b.type === 'gate') continue;
+        if (Math.hypot(b.ox - ox, b.oz - oz) < 0.95) { clash = true; break; }
+      }
+      if (clash) continue;
+      const co = w.cityOwner[ci];
+      if (co === 0) {
+        if (!this.reachable(city.cx + 0.5, city.cy + 0.5, gx + 0.5, gy + 0.5, 1200)) continue;
+        this.claimCellFor(city, ci);
+      } else if (co !== city.id + 1) {
+        continue;
+      }
+      // local +Z of gate/wall models points radially outward: rotate by angle a around Y
+      const rot = Math.PI / 2 - a;
+      return { ox, oz, rot };
+    }
+    return null;
+  }
+
   private placeBuildingSpot(city: City, minR: number, maxR: number): { ox: number; oz: number } {
     const w = this.w;
     const rad = this.claimTarget(city) - 0.4;
@@ -1132,18 +1215,25 @@ export class CivSystem {
         if (site) queen.push({ type: 'mine', target: mineTarget, minR: 0, maxR: 0 });
       }
     }
+    // targets at level N cover the requirements of level N+1 so a settlement can keep advancing
     if (dockSpot) pushQ('dock', 1, 1.7);
-    pushQ('workshop', lvl >= 4 ? 2 : lvl >= 3 ? 1 : 0, 1.3);
-    pushQ('forge', lvl >= 4 ? 1 : 0, 1.3);
-    pushQ('market', lvl >= 5 ? 2 : lvl >= 3 ? 1 : 0, 1.5);
-    // 3) steady growth of housing and fields
-    houseNeed();
-    pushQ('farm', farmTarget, 1.6);
-    // 4) military, culture and roads
+    pushQ('workshop', lvl >= 3 ? 2 : 0, 1.3);
+    pushQ('forge', lvl >= 3 ? 1 : 0, 1.3);
+    pushQ('market', lvl >= 4 ? 2 : lvl >= 3 ? 1 : 0, 1.5);
+    // 3) military, fortifications, culture and roads: a settlement that reached town level builds its defenses before further growth
     pushQ('barracks', lvl >= 5 ? 2 : lvl >= 2 || this.civAtWar(civ) ? 1 : 0, 1.6);
-    pushQ('tower', lvl >= 3 ? Math.min(3, lvl - 2) : 0, 1.5);
+    pushQ('tower', lvl >= 5 ? 3 : lvl >= 3 ? 2 : 0, 1.5);
+    const wallN = city.wallN || (lvl >= 4 ? 16 : 10);
+    if (lvl >= 3) {
+      if ((count.wall || 0) + (count.gate || 0) >= 2) pushQ('gate', 1, 1.5);
+      pushQ('fortress', lvl >= 4 ? 1 : 0, 2.2, 3.4);
+      pushQ('wall', wallN - 1, 1.5);
+    }
     pushQ('temple', lvl >= 5 ? 2 : lvl >= 3 ? 1 : 0, 1.5);
     pushQ('road', lvl >= 3 ? Math.min(12, 2 + lvl * 2) : 0, 0.85, 1.9);
+    // 4) steady growth of housing and fields
+    houseNeed();
+    pushQ('farm', farmTarget, 1.6);
 
     const item = queen[0];
     if (!item) return;
@@ -1169,12 +1259,19 @@ export class CivSystem {
 
     let ox = 0;
     let oz = 0;
+    let rot = -(this.rng() - 0.5) * 0.45;
     let ore: OreKind | undefined;
     let reserve: number | undefined;
     let maxReserve: number | undefined;
     if (type === 'dock' && dockSpot) {
       ox = dockSpot.ox;
       oz = dockSpot.oz;
+    } else if (type === 'wall' || type === 'gate') {
+      const spot = this.wallSlotFor(city, type === 'gate');
+      if (!spot) return;
+      ox = spot.ox;
+      oz = spot.oz;
+      rot = spot.rot;
     } else if (type === 'mine') {
       const site = this.findMineSite(city);
       if (!site) return;
@@ -1190,7 +1287,7 @@ export class CivSystem {
       oz = spot.oz;
     }
     const b: Building = {
-      type, ox, oz, rot: -(this.rng() - 0.5) * 0.45, progress: 0, built: false, seed: this.rng(),
+      type, ox, oz, rot, progress: 0, built: false, seed: this.rng(),
       variant, needs, got: {}, ore, reserve, maxReserve, condition: 100,
       log: [{ day: this.w.day, text: type === 'road' ? 'Начато строительство' : `Начато строительство: ${BUILDING_NAMES[type]}` }],
     };
@@ -1643,6 +1740,7 @@ export class CivSystem {
         e.scale = SPECIES[civ.race].scale;
         e.state = 'idle';
         e.timer = 1 + Math.random() * 2;
+        e.garrisonIdx = -1;
       }
       civ.soldiers = this.game.entities.countCivSoldiers(civ.id);
       return;
@@ -1676,6 +1774,7 @@ export class CivSystem {
         e.bestDist = 999;
         e.targetId = 0;
         e.jobIdx = -1;
+        e.garrisonIdx = -1;
         civ.gold -= 6;
         deficit--;
       }
@@ -1695,8 +1794,54 @@ export class CivSystem {
         e.stuckT = 0;
         e.bestDist = 999;
         e.targetId = 0;
+        e.garrisonIdx = -1;
         deficit++;
       }
+    }
+    // garrison posts: towers, barracks and fortresses keep a few soldiers on duty at home
+    const posts: { cityId: number; bIdx: number; slots: number }[] = [];
+    for (const id of civ.cities) {
+      const c = this.cityById.get(id);
+      if (!c || !c.official) continue;
+      for (let bi = 0; bi < c.buildings.length; bi++) {
+        const b = c.buildings[bi];
+        if (!b.built) continue;
+        if (b.type === 'tower') posts.push({ cityId: c.id, bIdx: bi, slots: 1 });
+        else if (b.type === 'fortress') posts.push({ cityId: c.id, bIdx: bi, slots: 3 });
+        else if (b.type === 'barracks') posts.push({ cityId: c.id, bIdx: bi, slots: 1 });
+      }
+    }
+    const used = new Map<string, number>();
+    for (const e of soldiers) {
+      if (!e.alive) continue;
+      if (typeof e.garrisonIdx !== 'number' || e.garrisonIdx < 0) continue;
+      const c = this.cityById.get(e.cityId);
+      const b = c && c.buildings[e.garrisonIdx];
+      const cap = b && b.built ? (GARRISON_SLOTS[b.type] || 0) : 0;
+      if (!b || cap <= 0) { e.garrisonIdx = -1; continue; }
+      const key = `${e.cityId}:${e.garrisonIdx}`;
+      const n = used.get(key) || 0;
+      if (n >= cap) { e.garrisonIdx = -1; continue; }
+      used.set(key, n + 1);
+    }
+    for (const p of posts) {
+      const key = `${p.cityId}:${p.bIdx}`;
+      let n = used.get(key) || 0;
+      for (const e of soldiers) {
+        if (n >= p.slots) break;
+        if (!e.alive || e.cityId !== p.cityId) continue;
+        if (typeof e.garrisonIdx === 'number' && e.garrisonIdx >= 0) continue;
+        e.garrisonIdx = p.bIdx;
+        e.kind = 'soldier';
+        e.role = 'soldier';
+        e.path = null;
+        e.pathI = 0;
+        e.state = 'idle';
+        e.timer = 0.4 + Math.random();
+        e.task = '';
+        n++;
+      }
+      used.set(key, n);
     }
     civ.soldiers = this.game.entities.countCivSoldiers(civ.id);
   }
@@ -2378,6 +2523,11 @@ export class CivSystem {
       parent.nextSettle = tick + 200;
       return;
     }
+    if (!this.game.entities.findPath(parent.cx + 0.5, parent.cy + 0.5, best.x + 0.5, best.y + 0.5)) {
+      // no walkable route (bays, cliffs): wait for a better spot instead of stranding settlers
+      parent.nextSettle = tick + 300;
+      return;
+    }
     const site = best;
     const send = Math.min(4, Math.max(2, Math.floor(parent.pop * 0.2)));
     if (parent.pop - send < 4) return;
@@ -2411,6 +2561,132 @@ export class CivSystem {
     parent.pop = Math.max(0, parent.pop - spawned);
     logCity(parent, w, `Переселенцы (${spawned} чел.) отправились основывать новое поселение.`);
     this.emit(civ, 'city', `Переселенцы из ${parent.name} отправились основывать новое поселение`, site.x + 0.5, site.y + 0.5);
+  }
+
+  /** are the two cells connected by land? */
+  sameLandmass(ax: number, ay: number, bx: number, by: number): boolean {
+    const S = this.w.size;
+    this.ensureComponents();
+    const a = this.comp[clamp(ay, 0, S - 1) * S + clamp(ax, 0, S - 1)];
+    const b = this.comp[clamp(by, 0, S - 1) * S + clamp(bx, 0, S - 1)];
+    return a >= 0 && a === b;
+  }
+
+  /** overseas colony site check: unowned coastal land on another landmass, away from existing settlements */
+  isValidColonySite(civ: Civ, x: number, y: number): boolean {
+    const w = this.w;
+    const S = w.size;
+    if (x < 3 || y < 3 || x >= S - 3 || y >= S - 3) return false;
+    const ci = y * S + x;
+    if (!this.game.terrain.setPassableCheck(ci)) return false;
+    if (w.lava[ci] > 0.05 || w.fire[ci] > 0.2) return false;
+    if (w.cityOwner[ci] !== 0 || w.owner[ci] !== 0) return false;
+    for (const c of this.cities) if (Math.hypot(c.cx - x, c.cy - y) < 9) return false;
+    let okN = 0;
+    for (const d of [1, -1, S, -S, S + 1, S - 1, -S + 1, -S - 1]) if (this.game.terrain.setPassableCheck(ci + d)) okN++;
+    if (okN < 5) return false;
+    let coast = false;
+    for (let dy = -3; dy <= 3 && !coast; dy++) {
+      for (let dx = -3; dx <= 3; dx++) {
+        if (dx * dx + dy * dy > 9) continue;
+        const nx = x + dx;
+        const ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+        if (w.isWater(ny * S + nx)) { coast = true; break; }
+      }
+    }
+    if (!coast) return false;
+    this.ensureComponents();
+    const k = this.comp[ci];
+    if (k < 0) return false;
+    for (const id of civ.cities) {
+      const c = this.cityById.get(id);
+      if (c && this.comp[c.cy * S + c.cx] === k) return false;
+    }
+    return true;
+  }
+
+  /** how many overseas colonies the population can sustain (independent of land conquests) */
+  maxOverseasColonies(civ: Civ): number {
+    return 1 + Math.floor(civ.peakPop / 60);
+  }
+
+  /** settlements the civilization holds on landmasses other than its capital's */
+  overseasColonies(civ: Civ): number {
+    const S = this.w.size;
+    this.ensureComponents();
+    const cap = this.cityById.get(civ.capital);
+    if (!cap) return 0;
+    const k = this.comp[cap.cy * S + cap.cx];
+    let n = 0;
+    for (const id of civ.cities) {
+      const c = this.cityById.get(id);
+      if (c && c.id !== cap.id && this.comp[c.cy * S + c.cx] !== k) n++;
+    }
+    return n;
+  }
+
+  /** found an overseas colony: settlers disembark at the shore and walk to the camp site */
+  foundSeaColony(civ: Civ, x: number, y: number, count: number, shipX: number, shipY: number): City | null {
+    const w = this.w;
+    const S = w.size;
+    if (!this.isValidColonySite(civ, x, y)) return null;
+    if (this.overseasColonies(civ) >= this.maxOverseasColonies(civ)) return null;
+    const nc = this.createFoundingCity(civ, x, y, { capital: false, silent: true });
+    if (!nc) return null;
+    // landing point: passable shore cell nearest to the ship that lies on the camp's landmass
+    let lx = x;
+    let ly = y;
+    let bestLand = 1e9;
+    for (let dy = -8; dy <= 8; dy++) {
+      for (let dx = -8; dx <= 8; dx++) {
+        const cx = x + dx;
+        const cy = y + dy;
+        if (cx < 2 || cy < 2 || cx >= S - 2 || cy >= S - 2) continue;
+        if (!this.game.terrain.setPassableCheck(cy * S + cx)) continue;
+        const ds = Math.hypot(cx + 0.5 - shipX, cy + 0.5 - shipY);
+        if (ds >= bestLand) continue;
+        if (!this.sameLandmass(cx, cy, x, y)) continue;
+        bestLand = ds;
+        lx = cx;
+        ly = cy;
+      }
+    }
+    let spawned = 0;
+    const n = Math.max(1, count);
+    const ents = this.game.entities;
+    ents.capBonus += n;
+    for (let k = 0; k < n; k++) {
+      const a = (k / n) * Math.PI * 2;
+      let px = lx + 0.5 + Math.cos(a) * 0.9;
+      let py = ly + 0.5 + Math.sin(a) * 0.9;
+      if (!ents.passableAt(px, py)) { px = lx + 0.5; py = ly + 0.5; }
+      if (!ents.passableAt(px, py)) continue;
+      const e = ents.spawnEntity(civ.race, px, py, 'settler', {
+        civId: civ.id, cityId: nc.id, role: 'settler', name: randPersonName(this.rng, civ.race), age: (20 + Math.random() * 18) * 24,
+      });
+      if (e) spawned++;
+    }
+    ents.capBonus = Math.max(0, ents.capBonus - n);
+    if (spawned === 0) {
+      civ.cities = civ.cities.filter((id) => id !== nc.id);
+      this.cities = this.cities.filter((c) => c.id !== nc.id);
+      this.cityById.delete(nc.id);
+      this.clearCityCells(nc);
+      return null;
+    }
+    if (civ.colonySites) {
+      let bi = -1;
+      let bd = 1e9;
+      for (let k = 0; k < civ.colonySites.length; k++) {
+        const d = Math.hypot(civ.colonySites[k].x - x, civ.colonySites[k].y - y);
+        if (d < bd) { bd = d; bi = k; }
+      }
+      if (bi >= 0 && bd <= 14) civ.colonySites.splice(bi, 1);
+    }
+    logCity(nc, w, `Заморская колония: на берег высадились поселенцы (${spawned} чел.).`);
+    this.emit(civ, 'city', `${civ.name}: основана заморская колония`, x + 0.5, y + 0.5);
+    return nc;
   }
 
   // ---------------- nomad founding ----------------

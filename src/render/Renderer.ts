@@ -15,6 +15,8 @@ import { EntityRenderer } from './EntityRenderer';
 import { EffectsRenderer } from './EffectsRenderer';
 import { WeatherRenderer } from './WeatherRenderer';
 import { ShipRenderer } from './ShipRenderer';
+import { CaravanRenderer } from './CaravanRenderer';
+import { AmbientRenderer } from './AmbientRenderer';
 
 function c(hex: string): THREE.Color {
   return new THREE.Color(hex);
@@ -57,6 +59,10 @@ export class Renderer {
   private territory: TerritoryRenderer;
   private entities: EntityRenderer;
   private shipsRenderer: ShipRenderer;
+  private caravansRenderer: CaravanRenderer;
+  private ambient: AmbientRenderer;
+  private nightFactor = 0;
+  private smokeT = 0;
   private weather: WeatherRenderer;
   private composer: EffectComposer | null = null;
   private bloomPass: UnrealBloomPass | null = null;
@@ -157,10 +163,14 @@ export class Renderer {
     this.scene.add(this.entities.group);
     this.shipsRenderer = new ShipRenderer(engine);
     this.scene.add(this.shipsRenderer.group);
+    this.caravansRenderer = new CaravanRenderer(engine);
+    this.scene.add(this.caravansRenderer.group);
     this.fx = new EffectsRenderer(engine);
     this.scene.add(this.fx.group);
     this.weather = new WeatherRenderer(engine);
     this.scene.add(this.weather.group);
+    this.ambient = new AmbientRenderer(engine);
+    this.scene.add(this.ambient.group);
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObs = new ResizeObserver(() => this.resize());
@@ -181,6 +191,7 @@ export class Renderer {
     this.buildings.setShadows(Q.shadows);
     this.entities.setShadows(Q.shadows);
     this.shipsRenderer.setShadows(Q.shadows);
+    this.caravansRenderer.setShadows(Q.shadows);
     this.veg.invalidate();
     this.setupComposer();
     this.resize();
@@ -244,6 +255,8 @@ export class Renderer {
     this.veg.invalidate();
     this.buildings.invalidate();
     this.territory.invalidate();
+    this.ambient.invalidate();
+    this.smokeT = 0;
     this.updateSky(this.engine.world.timeOfDay);
   }
 
@@ -292,6 +305,7 @@ export class Renderer {
     const az = Math.cos(a);
     const day = smoothstep(-0.07, 0.24, elev);
     const golden = clamp(1 - Math.abs(elev) / 0.42, 0, 1) * smoothstep(-0.2, 0.06, elev);
+    this.nightFactor = clamp(1 - day, 0, 1);
 
     // active light: sun by day, moon at night
     let intensity: number;
@@ -374,6 +388,9 @@ export class Renderer {
     this.territory.update(d);
     this.entities.update(time);
     this.shipsRenderer.update(time);
+    this.caravansRenderer.update(time);
+    this.ambient.update(d, time, this.nightFactor);
+    this.emitSmoke(d);
     this.fx.update(d, time);
     this.weather.update(d, time, this.cam.target.x, this.cam.target.z, clamp(this.cam.dist * 0.62, 16, 66));
 
@@ -382,6 +399,29 @@ export class Renderer {
     } else {
       this.webgl.render(this.scene, this.cam.camera);
     }
+  }
+
+  /** puffs chimney smoke from built houses and furnaces near the camera view */
+  private emitSmoke(dt: number): void {
+    this.smokeT -= dt;
+    if (this.smokeT > 0) return;
+    const src = this.ambient.smokeSources;
+    if (!src.length) {
+      this.smokeT = 0.4;
+      return;
+    }
+    const tgt = this.cam.target;
+    let emitted = false;
+    for (let tries = 0; tries < 5; tries++) {
+      const s = src[(Math.random() * src.length) | 0];
+      const dx = s.x - tgt.x;
+      const dz = s.z - tgt.z;
+      if (dx * dx + dz * dz > 52 * 52) continue;
+      this.fx.burstWorld('smoke', s.x, s.y + 0.04, s.z, 1, s.heavy ? 0.95 : 0.6);
+      emitted = true;
+      break;
+    }
+    this.smokeT = emitted ? 0.1 : 0.35;
   }
 
   dispose(): void {
@@ -396,6 +436,8 @@ export class Renderer {
     this.territory.dispose();
     this.entities.dispose();
     this.shipsRenderer.dispose();
+    this.caravansRenderer.dispose();
+    this.ambient.dispose();
     this.fx.dispose();
     this.weather.dispose();
     this.webgl.dispose();

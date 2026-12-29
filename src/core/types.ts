@@ -139,7 +139,7 @@ export interface Relation {
 export type BuildingType =
   | 'townhall' | 'house' | 'temple' | 'tower' | 'barracks' | 'farm' | 'mine' | 'dock'
   | 'warehouse' | 'sawmill' | 'workshop' | 'forge' | 'market' | 'road'
-  | 'mill' | 'bakery' | 'smelter';
+  | 'mill' | 'bakery' | 'smelter' | 'wall' | 'gate' | 'fortress';
 
 export interface BuildingLogEntry {
   day: number;
@@ -198,6 +198,9 @@ export interface CityStats {
   mills: number;
   bakeries: number;
   smelters: number;
+  walls: number;
+  gates: number;
+  fortresses: number;
   /** ore-rich cells in territory */
   ore: number;
   ironOre: number;
@@ -269,6 +272,11 @@ export interface City {
   deadTicks?: number;
   /** shipwright progress at the dock (0..1), set by sailors */
   shipProg?: number;
+  /** caravan yard progress at the market (0..1) */
+  caravanProg?: number;
+  /** frozen geometry of the defensive ring (radius in tiles, number of slots), set when the first wall is laid out */
+  wallR?: number;
+  wallN?: number;
 }
 
 export interface CitizenStats {
@@ -289,6 +297,8 @@ export interface LifeEntry {
   text: string;
 }
 
+export type ShipKind = 'trade' | 'fish' | 'transport' | 'explore';
+
 export interface Ship {
   id: number;
   civId: number;
@@ -299,16 +309,46 @@ export interface Ship {
   y: number;
   dir: number;
   speed: number;
-  kind: 'trade' | 'fish';
+  kind: ShipKind;
   cargoKind: keyof ResourceStock | '';
   cargoAmt: number;
   capacity: number;
-  state: 'docked' | 'sail';
+  state: 'docked' | 'sail' | 'fish';
   timer: number;
   path: number[] | null;
   pathI: number;
   hp: number;
   maxHp: number;
+  /** sailing to a fishing ground */
+  fishing?: boolean;
+  /** sailing on a reconnaissance cruise */
+  exploring?: boolean;
+  /** number of reconnaissance voyages made so far (sweeps new headings each trip) */
+  trips?: number;
+  /** colonists aboard a transport ship */
+  settlers?: number;
+  /** target shore cell of a colonization voyage */
+  colonyX?: number;
+  colonyY?: number;
+}
+
+export interface Caravan {
+  id: number;
+  civId: number;
+  color: string;
+  homeCityId: number;
+  destCityId: number;
+  x: number;
+  y: number;
+  dir: number;
+  speed: number;
+  cargoKind: keyof ResourceStock | '';
+  cargoAmt: number;
+  capacity: number;
+  state: 'wait' | 'travel';
+  timer: number;
+  path: number[] | null;
+  pathI: number;
 }
 
 export interface Civ {
@@ -345,6 +385,8 @@ export interface Civ {
   techs?: string[];
   /** progress toward the next technology */
   techXp?: number;
+  /** overseas shores discovered by explorers, suitable for a colony */
+  colonySites?: { x: number; y: number }[];
 }
 
 export interface WarPlan {
@@ -401,6 +443,8 @@ export interface Entity {
   name: string;
   /** index of the building the resident is working on */
   jobIdx: number;
+  /** index of the fortification (tower / fortress / barracks) this soldier is stationed at, -1 if in the field */
+  garrisonIdx?: number;
   /** resource type being hauled to a construction site */
   haulKind: number;
   haulAmt: number;

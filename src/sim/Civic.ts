@@ -213,6 +213,9 @@ export const BUILDING_NAMES: Record<BuildingType, string> = {
   mill: 'Мельница',
   bakery: 'Пекарня',
   smelter: 'Плавильня',
+  wall: 'Стена',
+  gate: 'Ворота',
+  fortress: 'Крепость',
 };
 
 export const ORE_NAMES: Record<OreKind, string> = {
@@ -264,7 +267,33 @@ export const BUILD_SPECS: Record<Exclude<BuildingType, 'house' | 'road'>, BuildS
   mill: { name: 'Мельница', needs: { wood: 8, stone: 8 }, buildTime: 9 },
   bakery: { name: 'Пекарня', needs: { wood: 8, stone: 10 }, buildTime: 9 },
   smelter: { name: 'Плавильня', needs: { wood: 6, stone: 16 }, buildTime: 10 },
+  wall: { name: 'Стена', needs: { wood: 2, stone: 6 }, buildTime: 5 },
+  gate: { name: 'Ворота', needs: { wood: 6, stone: 10, iron: 2 }, buildTime: 9 },
+  fortress: { name: 'Крепость', needs: { wood: 10, stone: 26, planks: 4, iron: 2 }, buildTime: 20 },
 };
+
+/** defensive value each fortification adds to its settlement */
+export const DEFENSE_VALUE: Partial<Record<BuildingType, number>> = {
+  tower: 6,
+  barracks: 4,
+  wall: 0.8,
+  gate: 6,
+  fortress: 16,
+};
+
+/** how many soldiers a fortification can hold */
+export const GARRISON_SLOTS: Partial<Record<BuildingType, number>> = {
+  tower: 1,
+  barracks: 1,
+  fortress: 3,
+};
+
+/** defensive ring of a settlement: radius and slot count (one gate, the rest are wall segments) */
+export function wallRing(radius: number, level: number): { R: number; N: number } {
+  const N = level >= 4 ? 16 : 10;
+  const R = Math.max(5.2, Math.min(9.0, radius * 0.55));
+  return { R, N };
+}
 
 export const ROAD_SPEC: BuildSpec = { name: 'Дорога', needs: { stone: 1 }, buildTime: 1.6 };
 
@@ -338,6 +367,7 @@ export function emptyStats(): CityStats {
     houses: 0, farms: 0, barracks: 0, temples: 0, warehouses: 0, mines: 0, sawmills: 0,
     workshops: 0, forges: 0, markets: 0, roads: 0, towers: 0, docks: 0,
     mills: 0, bakeries: 0, smelters: 0,
+    walls: 0, gates: 0, fortresses: 0,
     ore: 0, ironOre: 0, goldOre: 0, trees: 0,
   };
 }

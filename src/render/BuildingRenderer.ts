@@ -1,23 +1,28 @@
 import * as THREE from 'three';
 import type { BuildingType } from '../core/types';
 import type { GameEngine } from '../engine/GameEngine';
-import { RACE_TRAITS } from '../sim/Civic';
+import { RACE_TRAITS, wallRing } from '../sim/Civic';
 import { BUILDING_MODELS } from './models';
 
 const TYPES: BuildingType[] = [
   'townhall', 'house', 'temple', 'tower', 'barracks', 'farm', 'mine', 'dock',
   'warehouse', 'sawmill', 'workshop', 'forge', 'market', 'road', 'mill', 'bakery', 'smelter',
+  'wall', 'gate', 'fortress',
 ];
 const CAP: Record<BuildingType, number> = {
   townhall: 70, house: 680, temple: 150, tower: 320, barracks: 300, farm: 300, mine: 240, dock: 180,
   warehouse: 220, sawmill: 180, workshop: 180, forge: 160, market: 140, road: 2400,
   mill: 140, bakery: 140, smelter: 130,
+  wall: 900, gate: 120, fortress: 90,
 };
 const BASE_SCALE: Record<BuildingType, number> = {
   townhall: 1.08, house: 1.0, temple: 1.02, tower: 1.0, barracks: 1.0, farm: 1.0, mine: 1.0, dock: 1.0,
   warehouse: 1.04, sawmill: 1.0, workshop: 1.0, forge: 1.0, market: 1.0, road: 1.0,
   mill: 1.06, bakery: 1.0, smelter: 1.04,
+  wall: 1.0, gate: 1.06, fortress: 1.1,
 };
+/** gate and fortress face outward from the settlement center: no random seed swing */
+const ALIGNED: Partial<Record<BuildingType, boolean>> = { wall: true, gate: true, fortress: true };
 const HOUSE_VARIANT_SCALE = [0.84, 0.96, 1.04, 1.15, 1.26];
 
 /** silhouette changes during construction: plot → foundation → frame → walls/roof */
@@ -134,17 +139,26 @@ export class BuildingRenderer {
         const seedS = 0.9 + b.seed * 0.2;
         const variant = t === 'house' ? Math.max(0, Math.min(4, b.variant || 0)) : 0;
         const s = BASE_SCALE[t] * raceScale * (t === 'house' ? seedS * HOUSE_VARIANT_SCALE[variant] : 1) * (0.28 + 0.72 * ease) * (t === 'road' ? 1 : stageWidth(p, b.built));
-        const swing = !b.built ? Math.sin(p * 9.4) * 0.035 * (1 - p) : 0;
-        const rot = b.rot + (b.seed - 0.5) * 0.5 + swing;
+        const swing = !b.built && !ALIGNED[t] ? Math.sin(p * 9.4) * 0.035 * (1 - p) : 0;
+        const rot = b.rot + (ALIGNED[t] ? 0 : (b.seed - 0.5) * 0.5) + swing;
         vPos.set(wx, wy + (t === 'road' ? 0.015 : 0), wz);
         eul.set(0, rot, 0);
         q.setFromEuler(eul);
-        vScale.set(s, s * (t === 'farm' || t === 'road' ? 1 : (0.55 + 0.45 * ease) * raceY * stageHeight(p, b.built)), s);
+        // wall ring segments stretch along X so neighbouring pieces meet: chord = 2R·sin(π/N)
+        let chordK = 1;
+        if (t === 'wall' || t === 'gate') {
+          const ring = wallRing(city.radius, city.level);
+          const R = city.wallR ?? ring.R;
+          const N = city.wallN ?? ring.N;
+          const chord = 2 * R * Math.sin(Math.PI / N);
+          chordK = (chord * 1.04) / 1.44;
+        }
+        vScale.set(s * chordK, s * (t === 'farm' || t === 'road' ? 1 : (0.55 + 0.45 * ease) * raceY * stageHeight(p, b.built)), s);
         m4.compose(vPos, q, vScale);
         const idx = counts[t]++;
         mesh.setMatrixAt(idx, m4);
         // race and material tint for the base mesh
-        const stone = t === 'house' ? variant >= 2 : (t === 'forge' || t === 'tower' || t === 'mine' || t === 'temple' || t === 'smelter' || t === 'mill' || t === 'bakery');
+        const stone = t === 'house' ? variant >= 2 : (t === 'forge' || t === 'tower' || t === 'mine' || t === 'temple' || t === 'smelter' || t === 'mill' || t === 'bakery' || t === 'wall' || t === 'gate' || t === 'fortress');
         let br = 0.94 + 0.05 * rt[0];
         let bg = 0.94 + 0.05 * rt[1];
         let bb = 0.94 + 0.05 * rt[2];

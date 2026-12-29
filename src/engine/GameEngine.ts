@@ -9,13 +9,14 @@ import { Renderer } from '../render/Renderer';
 import { saveAutosave } from '../save/SaveSystem';
 import { CivSystem } from '../sim/CivSystem';
 import {
-  BUILDING_NAMES, CARRY, CARRY_KIND, CHILD_AGE, CONSTRUCTION_STAGES, HOUSE_SPECS, HOUSE_VARIANT_NAMES, ORE_NAMES,
+  BUILDING_NAMES, CARRY, CARRY_KIND, CHILD_AGE, CONSTRUCTION_STAGES, GARRISON_SLOTS, HOUSE_SPECS, HOUSE_VARIANT_NAMES, ORE_NAMES,
   RES_KEYS, RES_NAMES, RACE_TRAITS, ROLE_SKILL_NAMES, TECHS, TRAIT_BY_ID,
   buildingStage, cityLabel, houseCapacity, levelName, levelRequirements, resTotal, stageNameOf,
 } from '../sim/Civic';
 import { STAT_NAMES, ageStageName, skillLevel, traitName } from '../sim/Citizen';
 import { EntitySystem } from '../sim/EntitySystem';
 import { ShipSystem } from '../sim/ShipSystem';
+import { CaravanSystem } from '../sim/CaravanSystem';
 import { World } from '../world/World';
 import { generateWorld } from '../world/WorldGenerator';
 import { PhysicsSystem } from '../world/PhysicsSystem';
@@ -73,6 +74,7 @@ export class GameEngine {
   entities: EntitySystem;
   civs: CivSystem;
   ships: ShipSystem;
+  caravans: CaravanSystem;
   renderer: Renderer | null = null;
 
   quality: QualityId = 'high';
@@ -150,6 +152,7 @@ export class GameEngine {
     this.entities = new EntitySystem(this as GameEngine);
     this.civs = new CivSystem(this as GameEngine);
     this.ships = new ShipSystem(this as GameEngine);
+    this.caravans = new CaravanSystem(this as GameEngine);
     this.snapshot = this.buildSnapshot();
   }
 
@@ -232,6 +235,7 @@ export class GameEngine {
     this.entities.reset();
     this.civs.reset();
     this.ships.reset();
+    this.caravans.reset();
     if (full.populate) {
       this.civs.foundStartingCivs();
       this.civs.populateAnimals();
@@ -274,6 +278,7 @@ export class GameEngine {
     this.physics.reset();
     this.civs.rebuildMaps();
     this.ships.rebuild();
+    this.caravans.rebuild();
     this.sel = null;
     this.selectedCivId = null;
     this.miniKey = '';
@@ -384,6 +389,7 @@ export class GameEngine {
     this.entities.update(w.tick);
     this.civs.update(w.tick);
     this.ships.update(w.tick);
+    this.caravans.update(w.tick);
   }
 
   // ---------------- brush & tools ----------------
@@ -932,6 +938,10 @@ export class GameEngine {
         rows.push({ label: 'Государство', value: civ.name, color: civ.color });
         if (city) rows.push({ label: 'Поселение', value: cityLabel(city) });
         rows.push({ label: 'Занятие', value: isChild ? 'Ребёнок' : (ROLE_NAMES[e.role] || e.role) });
+        if (!isChild && city && typeof e.garrisonIdx === 'number' && e.garrisonIdx >= 0) {
+          const gb = city.buildings[e.garrisonIdx];
+          if (gb && gb.built) rows.push({ label: 'Служба', value: `Гарнизон: ${BUILDING_NAMES[gb.type]}`, color: '#9ecbff' });
+        }
       } else {
         rows.push({ label: 'Статус', value: e.kind === 'settler' ? 'Переселенец' : 'Странник' });
         rows.push({ label: 'Занятие', value: e.kind === 'settler' ? 'Идёт основывать поселение' : 'Ищет место для поселения' });
@@ -1041,6 +1051,14 @@ export class GameEngine {
       if (b.ore) rows.push({ label: 'Порода', value: ORE_NAMES[b.ore] });
       if (b.type === 'mine') rows.push({ label: 'Запас руды', value: b.depleted ? 'выработан' : `${Math.floor(b.reserve ?? 0)} / ${Math.floor(b.maxReserve ?? 0)}`, color: b.depleted ? '#ff8a8a' : undefined });
       rows.push({ label: 'Работники', value: `${workers}` });
+      const gSlots = GARRISON_SLOTS[b.type] || 0;
+      if (gSlots > 0 && b.built) {
+        let garrison = 0;
+        for (const o of this.entities.entities) {
+          if (o.alive && o.kind === 'soldier' && o.cityId === c.id && o.garrisonIdx === sel.buildingIndex) garrison++;
+        }
+        rows.push({ label: 'Гарнизон', value: `${garrison} / ${gSlots}`, color: garrison >= gSlots ? '#8fe08f' : '#f6c453' });
+      }
       const sections: SelectionSection[] = [];
       const matRows = RES_KEYS
         .filter((k) => (b.needs?.[k] || 0) > 0 || (b.got?.[k] || 0) > 0)
@@ -1167,7 +1185,13 @@ export class GameEngine {
           { label: 'Мельницы', value: `${c.stats.mills}` },
           { label: 'Пекарни', value: `${c.stats.bakeries}` },
           { label: 'Плавильни', value: `${c.stats.smelters}` },
-          { label: 'Корабли', value: `${this.ships.countFor(c.id)}` },
+          { label: 'Стены', value: `${c.stats.walls || 0}` },
+          { label: 'Ворота', value: `${c.stats.gates || 0}` },
+          { label: 'Крепости', value: `${c.stats.fortresses || 0}` },
+          { label: 'Гарнизон', value: `${this.countGarrison(c.id)} чел.` },
+          { label: 'Оборона', value: `${Math.round(c.defense)}` },
+          { label: 'Флот', value: this.ships.fleetLabel(c.id) },
+          { label: 'Караваны', value: `${this.caravans.countFor(c.id)}` },
           { label: 'Расширение', value: `С ${c.frontier.n} · В ${c.frontier.e} · Ю ${c.frontier.s} · З ${c.frontier.w}` },
         ],
       };
@@ -1262,6 +1286,7 @@ export class GameEngine {
           { label: 'Войск', value: `${civ.soldiers}` },
           { label: 'Казна', value: `${Math.round(civ.gold)} зл.` },
           { label: 'Корабли', value: `${this.ships.countForCiv(civ.id)}` },
+          { label: 'Караваны', value: `${this.caravans.countForCiv(civ.id)}` },
           { label: 'Технологии', value: `${techList.length}` },
           { label: 'Войны', value: wars > 0 ? `${wars}` : 'нет', color: wars > 0 ? '#ff8a8a' : undefined },
           { label: 'Союзы', value: allies > 0 ? `${allies}` : 'нет' },
@@ -1310,6 +1335,14 @@ export class GameEngine {
       biome: b as SelectionInfo['biome'],
       tags,
     };
+  }
+
+  private countGarrison(cityId: number): number {
+    let n = 0;
+    for (const o of this.entities.entities) {
+      if (o.alive && o.kind === 'soldier' && o.cityId === cityId && typeof o.garrisonIdx === 'number' && o.garrisonIdx >= 0) n++;
+    }
+    return n;
   }
 
   private updateHover(): void {

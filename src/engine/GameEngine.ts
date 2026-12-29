@@ -1,6 +1,6 @@
 import {
   BIOME_INFO, DAYS_PER_YEAR, RACES, SEA_LEVEL, SEASON_NAMES, SPECIES, SPECIES_ORDER, TICKS_PER_DAY, TICKS_PER_SECOND, TILES,
-  clamp, fmtNum, seasonOf, type AnimalId, type QualityId, type RaceId, type SpeciesId,
+  WATER_QUALITIES, clamp, fmtNum, seasonOf, type AnimalId, type QualityId, type RaceId, type SpeciesId, type WaterQualityId,
 } from '../core/constants';
 import type {
   SelectionInfo, SelectionSection, SpeciesCount, Toast, ToolCategory, ToolDef, UiSnapshot, WorldParams,
@@ -26,6 +26,7 @@ import { TOOL_DEFS, TOOL_MAP, toolsByCategory } from './tools';
 import type { EffectsRenderer } from '../render/EffectsRenderer';
 
 const STORAGE_QUALITY = 'godbox_quality_v1';
+const STORAGE_WATER_QUALITY = 'godbox_water_quality_v1';
 const STORAGE_PARAMS = 'godbox_params_v1';
 
 export function randomSeed(): string {
@@ -78,6 +79,7 @@ export class GameEngine {
   renderer: Renderer | null = null;
 
   quality: QualityId = 'high';
+  waterQuality: WaterQualityId = 'high';
   speed = 1;
   paused = false;
   mode: 'god' | 'observe' = 'god';
@@ -140,6 +142,8 @@ export class GameEngine {
   constructor() {
     const savedQ = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_QUALITY) : null;
     if (savedQ === 'low' || savedQ === 'medium' || savedQ === 'high') this.quality = savedQ;
+    const savedWQ = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_WATER_QUALITY) : null;
+    if (savedWQ && (WATER_QUALITIES as readonly string[]).includes(savedWQ)) this.waterQuality = savedWQ as WaterQualityId;
     let params = GameEngine.defaultParams();
     try {
       const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_PARAMS) : null;
@@ -182,6 +186,7 @@ export class GameEngine {
     if (this.renderer) return;
     this.renderer = new Renderer(this, container);
     this.renderer.setQuality(this.quality);
+    this.renderer.setWaterQuality(this.waterQuality);
     this.renderer.setTerritoriesVisible(this.showTerritories);
     const c = this.renderer.canvas;
     c.addEventListener('pointerdown', this.onPointerDown);
@@ -1466,6 +1471,13 @@ export class GameEngine {
     this.emit();
   }
 
+  setWaterQuality(q: WaterQualityId): void {
+    this.waterQuality = q;
+    try { localStorage.setItem(STORAGE_WATER_QUALITY, q); } catch { /* ignore */ }
+    this.renderer?.setWaterQuality(q);
+    this.emit();
+  }
+
   setGlobalTemp(v: number): void {
     this.world.globalTemp = clamp(v, -25, 25);
     this.refreshClimate();
@@ -1583,6 +1595,7 @@ export class GameEngine {
       globalTemp: w.globalTemp,
       rainfall: w.rainfall,
       quality: this.quality,
+      waterQuality: this.waterQuality,
       stats: {
         pop: this.civs.totalPop(),
         animals: this.entities.countAnimals(),

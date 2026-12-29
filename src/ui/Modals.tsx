@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
 import {
-  BIOME_INFO, RACE_CSS, SPECIES, SPECIES_ORDER, fmtNum, type QualityId,
+  BIOME_INFO, RACE_CSS, SPECIES, SPECIES_ORDER, fmtNum, type QualityId, type WaterQualityId,
 } from '../core/constants';
 import { randomSeed } from '../engine/GameEngine';
 import {
@@ -281,6 +281,13 @@ const QUALITY_OPTIONS: { id: QualityId; name: string; desc: string; icon: string
   { id: 'high', name: 'Высокое', desc: 'Мягкие тени, свечение, максимум деревьев, существ и эффектов.', icon: 'crown' },
 ];
 
+const WATER_QUALITY_OPTIONS: { id: WaterQualityId; name: string; desc: string }[] = [
+  { id: 'low', name: 'Низкое', desc: 'Лёгкие волны, отражения неба, луны и огней' },
+  { id: 'medium', name: 'Среднее', desc: 'Больше слоёв ряби, дождевые круги, блики' },
+  { id: 'high', name: 'Высокое', desc: 'Отражения берегов и построек, детальная пена' },
+  { id: 'ultra', name: 'Ультра', desc: 'Максимум деталей поверхности и чёткие отражения' },
+];
+
 function SettingsModal({ onClose }: ModalProps) {
   const s = useSnapshot();
   return (
@@ -300,6 +307,23 @@ function SettingsModal({ onClose }: ModalProps) {
             <span className="qc-radio"><i /></span>
           </button>
         ))}
+      </div>
+      <div className="water-q-block">
+        <div className="water-q-title">
+          <span><Icon name="water" size={14} /> Качество воды</span>
+          <small>{WATER_QUALITY_OPTIONS.find((o) => o.id === s.waterQuality)?.desc}</small>
+        </div>
+        <div className="water-q-row">
+          {WATER_QUALITY_OPTIONS.map((o) => (
+            <button
+              key={o.id}
+              className={`water-q-btn ${s.waterQuality === o.id ? 'active' : ''}`}
+              onClick={() => { engine.setWaterQuality(o.id); engine.toast(`Качество воды: ${o.name.toLowerCase()}`, 'info'); }}
+            >
+              {o.name}
+            </button>
+          ))}
+        </div>
       </div>
       <div className="settings-info">
         <div><span>Кадров в секунду</span><b>{s.fps} FPS</b></div>

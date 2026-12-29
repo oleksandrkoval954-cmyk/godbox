@@ -219,6 +219,10 @@ export const QUALITY = {
 } as const;
 export type QualityId = keyof typeof QUALITY;
 
+export const WATER_QUALITIES = ['low', 'medium', 'high', 'ultra'] as const;
+export type WaterQualityId = (typeof WATER_QUALITIES)[number];
+export const WATER_QUALITY_LEVEL: Record<WaterQualityId, number> = { low: 0, medium: 1, high: 2, ultra: 3 };
+
 export function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }

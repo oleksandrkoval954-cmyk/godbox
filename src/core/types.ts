@@ -1,4 +1,4 @@
-import type { Biome, RaceId, SpeciesId } from './constants';
+import type { Biome, RaceId, SpeciesId, WaterQualityId } from './constants';
 
 export interface Tree {
   kind: number;
@@ -581,6 +581,7 @@ export interface UiSnapshot {
   globalTemp: number;
   rainfall: number;
   quality: 'low' | 'medium' | 'high';
+  waterQuality: WaterQualityId;
   stats: {
     pop: number;
     animals: number;
